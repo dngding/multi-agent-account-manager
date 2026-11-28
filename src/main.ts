@@ -19,6 +19,9 @@ import type {
   ManagerSnapshot,
   ProviderId,
   ProviderInfo,
+  ProxyGateAssignment,
+  ProxyGateProbeSnapshot,
+  ProxyGateSnapshot,
   ProxyTestResult,
   QuotaDetail,
   ScanQrResult,
@@ -41,6 +44,13 @@ type AccountDraft = {
   saving?: boolean;
   proxyTesting?: boolean;
   proxyTestResult?: ProxyTestResult | null;
+  gateExpanded?: boolean;
+  gateSnapshot?: ProxyGateSnapshot | null;
+  gateProbe?: ProxyGateProbeSnapshot | null;
+  gateSelectedEntryId?: string;
+  gateSearch?: string;
+  gateLoading?: boolean;
+  gateError?: string | null;
   confirmClear?: boolean;
 };
 
@@ -54,6 +64,73 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "上海", value: "Asia/Shanghai" },
   { label: "UTC", value: "UTC" },
 ];
+
+const PROXY_GATE_ENDPOINT_PATTERN = /^http:\/\/127\.0\.0\.1:191\d{2}$/i;
+
+function isProxyGateEndpoint(raw: string | null | undefined): boolean {
+  return Boolean(raw && PROXY_GATE_ENDPOINT_PATTERN.test(raw.trim()));
+}
+
+function proxyGateAssignmentFor(
+  assignment: ProxyGateAssignment[],
+  providerId: ProviderId,
+  uuid: string
+): ProxyGateAssignment | undefined {
+  return assignment.find((item) => item.providerId === providerId && item.uuid === uuid);
+}
+
+function proxyGateHealthRank(health: string | null | undefined): number {
+  if (health === "available") return 0;
+  if (health === "handshake_only") return 1;
+  if (health === "unavailable") return 2;
+  return 3;
+}
+
+function proxyGateHealthText(
+  health: string | null | undefined,
+  latencyMs: number | null | undefined
+): string {
+  const label =
+    health === "available"
+      ? "可用"
+      : health === "handshake_only"
+        ? "仅握手"
+        : health === "unavailable"
+          ? "不可用"
+          : "未检测";
+  return latencyMs == null ? label : `${label} · ${latencyMs}ms`;
+}
+
+function proxyGatePickerEntries(draft: AccountDraft): Array<{
+  entryId: string;
+  displayName: string;
+  type: string;
+  health?: string | null;
+  latencyMs?: number | null;
+  message?: string | null;
+}> {
+  const entries = draft.gateProbe?.entries?.length
+    ? draft.gateProbe.entries
+    : (draft.gateSnapshot?.entries ?? []);
+  const query = (draft.gateSearch ?? "").trim().toLocaleLowerCase();
+  return [...entries]
+    .filter((entry) => {
+      if (!query) return true;
+      return `${entry.displayName} ${entry.entryId} ${entry.type}`
+        .toLocaleLowerCase()
+        .includes(query);
+    })
+    .sort((left, right) => {
+      const rank =
+        proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
+      if (rank !== 0) return rank;
+      const latency =
+        (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+        (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+      if (latency !== 0) return latency;
+      return left.entryId.localeCompare(right.entryId);
+    });
+}
 
 type ModalMode =
   | { kind: "none" }
@@ -146,6 +223,10 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" };
+
+type AccountModal =
+  | Extract<ModalMode, { kind: "add" }>
+  | Extract<ModalMode, { kind: "rename" }>;
 
 type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };
 
@@ -1214,6 +1295,43 @@ async function callCommand(
   }
 }
 
+async function loadProxyGateForModal(
+  currentModal: AccountModal
+): Promise<void> {
+  if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+  currentModal.gateLoading = true;
+  currentModal.gateError = null;
+  render();
+  try {
+    const gate = await invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot");
+    const [probe, manager] = await Promise.all([
+      invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
+      invoke<ManagerSnapshot>("get_manager_state"),
+    ]);
+    if (modal !== currentModal) return;
+    currentModal.gateSnapshot = gate;
+    currentModal.gateProbe = probe;
+    snapshot = manager;
+    const assignment = proxyGateAssignmentFor(
+      gate.assignments,
+      currentModal.account.providerId,
+      currentModal.account.uuid
+    );
+    currentModal.gateSelectedEntryId =
+      assignment?.entryId ??
+      currentModal.gateSelectedEntryId ??
+      probe.entries[0]?.entryId ??
+      gate.entries[0]?.entryId;
+    if (probe.error) currentModal.gateError = probe.error;
+    if (!probe.available && gate.error) currentModal.gateError = gate.error;
+  } catch (err) {
+    if (modal === currentModal) currentModal.gateError = String(err);
+  } finally {
+    currentModal.gateLoading = false;
+    if (modal === currentModal) render();
+  }
+}
+
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
   return (
     state.providers.find((p) => p.id === state.selectedProviderId) ??
@@ -1665,6 +1783,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ) ?? renameAcc)
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
+    const gateAssignment =
+      currentAcc && modal.gateSnapshot
+        ? proxyGateAssignmentFor(
+            modal.gateSnapshot.assignments,
+            currentAcc.providerId,
+            currentAcc.uuid
+          )
+        : undefined;
+    const gateEntries = proxyGatePickerEntries(modal);
+    const selectedGateEntryId =
+      modal.gateSelectedEntryId ??
+      gateAssignment?.entryId ??
+      gateEntries[0]?.entryId ??
+      "";
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
@@ -1673,9 +1805,36 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${supportsProxy ? `
             <label class="modal-desc" for="modal-proxy-input">HTTP CONNECT 代理（留空使用系统网络）</label>
             <div class="proxy-input-row">
-              <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="http://127.0.0.1:7890" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
-              ${!isMobilePlatform(platform) ? `<button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting ? "disabled" : ""}>${proxyTesting ? "测速中..." : "测试连接"}</button>` : ""}
+              <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="http://127.0.0.1:7890" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving || modal.gateExpanded ? "disabled" : ""} />
+              ${!isMobilePlatform(platform) ? `<button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || modal.gateExpanded ? "disabled" : ""}>${proxyTesting ? "测速中..." : "测试连接"}</button>` : ""}
             </div>
+            ${!creating && platform === "windows" ? `
+              <div class="proxy-gate-toolbar">
+                <button id="proxy-gate-toggle" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${modal.gateExpanded ? "改用手动代理" : "从 Proxy Gate 选择"}</button>
+                ${gateAssignment ? `<span class="proxy-gate-bound">已绑定 ${escapeHtml(gateAssignment.displayName)} · ${escapeHtml(gateAssignment.endpoint)}</span>` : ""}
+              </div>
+              ${modal.gateExpanded ? `
+                <div class="proxy-gate-panel">
+                  <div class="proxy-gate-actions">
+                    <button id="proxy-gate-probe" class="btn mini-test-btn" type="button" ${modal.gateLoading ? "disabled" : ""}>${modal.gateLoading ? "检测中..." : "检测并排序"}</button>
+                    ${gateAssignment ? `<button id="proxy-gate-unassign" class="btn danger-outline mini-test-btn" type="button" ${modal.gateLoading ? "disabled" : ""}>解除绑定</button>` : ""}
+                  </div>
+                  <input id="modal-proxy-gate-search" class="modal-input" maxlength="120" placeholder="搜索入口名称、ID 或类型" value="${escapeHtml(modal.gateSearch ?? "")}" ${modal.gateLoading ? "disabled" : ""} />
+                  <select id="modal-proxy-gate-select" class="modal-input" ${modal.gateLoading || gateEntries.length === 0 ? "disabled" : ""}>
+                    ${gateEntries.length === 0
+                      ? `<option value="">没有可选择的代理入口</option>`
+                      : gateEntries
+                          .map(
+                            (entry) =>
+                              `<option value="${escapeHtml(entry.entryId)}"${entry.entryId === selectedGateEntryId ? " selected" : ""}>${escapeHtml(`${proxyGateHealthText(entry.health, entry.latencyMs)} · ${entry.displayName} · ${entry.type}`)}</option>`
+                          )
+                          .join("")}
+                  </select>
+                  <div class="modal-hint">可用入口自动排在前面；同一状态按延迟排序。绑定后会把固定的本地端点写入该账号。</div>
+                  ${modal.gateError ? `<div class="proxy-test-box err">${escapeHtml(modal.gateError)}</div>` : ""}
+                </div>
+              ` : ""}
+            ` : ""}
             ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
             <div class="modal-hint">仅作用于内嵌页面；外部浏览器登录与更新检查不走此代理。</div>
           ` : ""}
@@ -3216,6 +3375,7 @@ function render(): void {
   const preservedInputIds = new Set([
     "modal-alias-input",
     "modal-proxy-input",
+    "modal-proxy-gate-search",
     "modal-timezone-input",
     "modal-shortcut-input",
     "modal-group-name-input",
@@ -4841,14 +5001,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.renameUuid;
       const acc = state.accounts.find((a) => a.providerId === provider.id && a.uuid === uuid);
       if (acc) {
-        await setModal({
+        const nextModal = {
           kind: "rename",
           account: acc,
           draft: acc.autoAlias ? "" : acc.alias,
           proxyDraft: acc.proxyUrl ?? "",
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
-        });
+          gateExpanded: isProxyGateEndpoint(acc.proxyUrl),
+          gateSnapshot: null,
+          gateProbe: null,
+          gateSelectedEntryId: undefined,
+          gateSearch: "",
+          gateLoading: false,
+          gateError: null,
+        } as const;
+        await setModal(nextModal);
+        if (nextModal.gateExpanded) {
+          await loadProxyGateForModal(nextModal);
+        }
       }
     });
   });
@@ -5032,6 +5203,97 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  });
+
+  document.querySelector("#proxy-gate-toggle")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.saving) return;
+    currentModal.gateExpanded = !currentModal.gateExpanded;
+    currentModal.gateError = null;
+    if (currentModal.gateExpanded) {
+      render();
+      await loadProxyGateForModal(currentModal);
+    } else {
+      if (isProxyGateEndpoint(currentModal.account.proxyUrl)) {
+        currentModal.proxyDraft = "";
+      }
+      currentModal.proxyTestResult = null;
+      render();
+    }
+  });
+
+  document.querySelector("#proxy-gate-probe")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+    currentModal.gateLoading = true;
+    currentModal.gateError = null;
+    render();
+    try {
+      const [gate, probe] = await Promise.all([
+        invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot"),
+        invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
+      ]);
+      if (modal !== currentModal) return;
+      currentModal.gateSnapshot = gate;
+      currentModal.gateProbe = probe;
+      if (
+        !currentModal.gateSelectedEntryId ||
+        !probe.entries.some((entry) => entry.entryId === currentModal.gateSelectedEntryId)
+      ) {
+        currentModal.gateSelectedEntryId = probe.entries[0]?.entryId;
+      }
+      if (probe.error) currentModal.gateError = probe.error;
+    } catch (err) {
+      if (modal === currentModal) currentModal.gateError = String(err);
+    } finally {
+      currentModal.gateLoading = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelector("#proxy-gate-unassign")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+    currentModal.gateLoading = true;
+    currentModal.gateError = null;
+    render();
+    try {
+      const gate = await invoke<ProxyGateSnapshot>("unassign_proxy_gate_account", {
+        providerId: currentModal.account.providerId,
+        uuid: currentModal.account.uuid,
+      });
+      const manager = await invoke<ManagerSnapshot>("get_manager_state");
+      if (modal !== currentModal) return;
+      currentModal.gateSnapshot = gate;
+      currentModal.gateProbe = null;
+      currentModal.gateSelectedEntryId = undefined;
+      currentModal.proxyDraft = "";
+      snapshot = manager;
+    } catch (err) {
+      if (modal === currentModal) currentModal.gateError = String(err);
+    } finally {
+      currentModal.gateLoading = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelector("#modal-proxy-gate-select")?.addEventListener("change", (event) => {
+    if (modal.kind !== "rename") return;
+    const select = event.currentTarget as HTMLSelectElement;
+    modal.gateSelectedEntryId = select.value;
+    modal.gateError = null;
+  });
+
+  document.querySelector("#modal-proxy-gate-search")?.addEventListener("input", (event) => {
+    if (modal.kind !== "rename") return;
+    const input = event.currentTarget as HTMLInputElement;
+    modal.gateSearch = input.value;
+    const selected = modal.gateSelectedEntryId;
+    const entries = proxyGatePickerEntries(modal);
+    if (!entries.some((entry) => entry.entryId === selected)) {
+      modal.gateSelectedEntryId = entries[0]?.entryId;
+    }
+    render();
   });
 
   document.querySelector("#modal-clear-data-btn")?.addEventListener("click", async () => {
@@ -5702,21 +5964,61 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       let saved = false;
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
-        saved = currentModal.kind === "add"
-          ? await callCommand("add_account", {
+        if (currentModal.kind === "add") {
+          saved = await callCommand("add_account", {
             providerId: currentModal.providerId,
             alias,
             proxyUrl,
             timezone,
             rawCookies: rawCookies || undefined,
-          })
-          : await callCommand("rename_account", {
+          });
+        } else if (currentModal.gateExpanded) {
+          const entryId = currentModal.gateSelectedEntryId;
+          if (!entryId) {
+            currentModal.gateError = "请先检测并选择一个 Proxy Gate 入口";
+            render();
+            return;
+          }
+          const gate = await invoke<ProxyGateSnapshot>("assign_proxy_gate_account", {
+            providerId: currentModal.account.providerId,
+            uuid: currentModal.account.uuid,
+            accountAlias: alias,
+            timezone,
+            entryId,
+          });
+          const manager = await invoke<ManagerSnapshot>("get_manager_state");
+          currentModal.gateSnapshot = gate;
+          snapshot = manager;
+          saved = true;
+        } else {
+          const wasGateBound =
+            isProxyGateEndpoint(currentModal.account.proxyUrl) ||
+            Boolean(
+              currentModal.gateSnapshot &&
+                proxyGateAssignmentFor(
+                  currentModal.gateSnapshot.assignments,
+                  currentModal.account.providerId,
+                  currentModal.account.uuid
+                )
+            );
+          if (wasGateBound) {
+            await invoke<ProxyGateSnapshot>("unassign_proxy_gate_account", {
+              providerId: currentModal.account.providerId,
+              uuid: currentModal.account.uuid,
+            });
+            snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+          }
+          saved = await callCommand("rename_account", {
             providerId: currentModal.account.providerId,
             uuid: currentModal.account.uuid,
             alias,
             proxyUrl,
             timezone,
           });
+        }
+      } catch (err) {
+        currentModal.gateError = String(err);
+        currentModal.error = String(err);
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {

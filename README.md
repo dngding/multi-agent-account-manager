@@ -36,6 +36,7 @@
 - **快捷切号、托盘、代理与深色模式**：
   - 支持 `⌘1~9` / `Ctrl+1~9` 及 `⌘↑`/`⌘↓`/`⌘[`/`⌘]` 快捷切号，全局呼出/隐藏快捷键，关闭最小化到系统托盘，随系统切换深色模式。
   - 支持每个账号独立 HTTP CONNECT 代理（`http://主机:端口`，支持 macOS / Windows / iOS）及一键测速，展示认证 Cookie 剩余有效期，一键复制当前账号 Cookie，并支持客户端内 GitHub Releases `SHA-256` 校验覆盖更新。
+- **Windows Proxy Gate（可选）**：已有账号可直接从本地 Mihomo / Clash 固定入口池选择代理，自动检测并按可用性与延迟排序；每个账号获得独立的固定 `127.0.0.1:191xx` 入口。代理池每周更新会热重载，入口删除、静态链变化或上游断线时 fail-closed，不回退直连。详见[Proxy Gate 接入说明](docs/proxy-gate-integration.md)。
 
 ---
 
@@ -244,7 +245,7 @@
 
 ## 本地开发
 
-环境要求：Node.js 22+、Rust 1.85+；Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
+环境要求：Node.js 22+、Rust 1.85+；独立 Proxy Gate 使用 Rust 1.88+。Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
 
 ```bash
 npm ci
