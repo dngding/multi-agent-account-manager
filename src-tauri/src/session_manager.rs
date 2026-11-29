@@ -5013,15 +5013,15 @@ impl SessionManager {
       drop(locked);
 
       let bound_proxy_url = if let Some((adapter, entry_id)) = proxy_gate {
-        let assignment = match adapter.assign(&provider_id, &uuid, entry_id) {
+        let assignment = match adapter.assign(provider_id.as_str(), &uuid, entry_id) {
           Ok(assignment) => assignment,
           Err(error) => {
-            let _ = adapter.unassign(&provider_id, &uuid);
+            let _ = adapter.unassign(provider_id.as_str(), &uuid);
             return Err(format!("Proxy Gate 绑定失败：{error}"));
           }
         };
-        if let Err(error) = adapter.preflight(&provider_id, &uuid) {
-          let _ = adapter.unassign(&provider_id, &uuid);
+        if let Err(error) = adapter.preflight(provider_id.as_str(), &uuid) {
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
           return Err(format!("Proxy Gate 检查未通过，已回滚绑定：{error}"));
         }
         proxy_raw = assignment.endpoint.clone();
@@ -5033,7 +5033,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         if let Some((adapter, _)) = proxy_gate {
-          let _ = adapter.unassign(&provider_id, &uuid);
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
         }
         return Err("新增账号期间出现 UUID 归属冲突，已回滚 Proxy Gate 绑定".to_string());
       }
@@ -5056,7 +5056,7 @@ impl SessionManager {
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
         if let Some((adapter, _)) = proxy_gate {
-          let _ = adapter.unassign(&provider_id, &uuid);
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
         }
         return Err(err);
       }
@@ -5126,7 +5126,7 @@ impl SessionManager {
         format!("账号已创建，但打开失败；可稍后重试：{error}")
       });
     }
-    self.get_snapshot().await
+    Ok(self.get_snapshot().await)
   }
 
   async fn rollback_created_account(
@@ -5136,7 +5136,7 @@ impl SessionManager {
     proxy_gate_adapter: Option<&ProxyGateAdapter>,
   ) {
     if let Some(adapter) = proxy_gate_adapter {
-      let _ = adapter.unassign(&key.provider_id, &key.uuid);
+      let _ = adapter.unassign(key.provider_id.as_str(), &key.uuid);
     }
     let mut locked = self.inner.lock().await;
     locked
