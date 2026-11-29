@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::config::atomic_write_json;
-use crate::gateway::{control_path_for, Gateway, GatewayError};
+use crate::gateway::{control_path_for, AssignmentStatus, Gateway, GatewayError};
 
 pub const PROTOCOL_NAME: &str = "PGCP/1";
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -417,7 +417,7 @@ fn validate_auth(
     descriptor: &ControlDescriptor,
 ) -> std::result::Result<(), RpcFailure> {
     let auth = parse_auth(params)?;
-    validate_auth_value(&auth, descriptor)
+    validate_auth_parts(&auth, descriptor)
 }
 
 fn validate_auth_value(
@@ -428,6 +428,13 @@ fn validate_auth_value(
         RpcFailure::protocol("auth must be an object with token, instanceId, and protocolVersion")
     })?;
     let auth = parse_auth(params)?;
+    validate_auth_parts(&auth, descriptor)
+}
+
+fn validate_auth_parts(
+    auth: &Auth,
+    descriptor: &ControlDescriptor,
+) -> std::result::Result<(), RpcFailure> {
     if !constant_time_eq(auth.token.as_bytes(), descriptor.token.as_bytes()) {
         return Err(RpcFailure::new(
             Value::Null,
@@ -539,12 +546,13 @@ async fn dispatch(
             let account_id = required_string(&request.params, "accountId")?;
             let entry_id = required_string(&request.params, "entryId")?;
             let port = optional_port(&request.params)?;
-            let assignment = map_gateway_result(
+            let assignment = serde_json::from_value::<AssignmentStatus>(map_gateway_result(
                 context
                     .gateway
                     .assign(account_id, entry_id, port)
                     .await,
-            )?;
+            )?)
+            .map_err(internal_failure)?;
             // Refresh immediately so the account manager receives a usable
             // allow/deny decision instead of waiting for the periodic interval.
             // The assignment remains persisted and fail-closed if this refresh
@@ -830,9 +838,10 @@ mod tests {
     async fn frame_limit_is_enforced_while_bytes_are_read() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (mut client, server) = tokio::join!(TcpStream::connect(address), async {
+        let (client, server) = tokio::join!(TcpStream::connect(address), async {
             listener.accept().await.unwrap().0
         });
+        let mut client = client.unwrap();
         let payload = vec![b'x'; MAX_FRAME_BYTES + 1];
         let writer = tokio::spawn(async move {
             let _ = client.write_all(&payload).await;

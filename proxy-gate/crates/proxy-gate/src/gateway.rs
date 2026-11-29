@@ -140,7 +140,11 @@ impl Gateway {
             .map(|assignment| {
                 (
                     assignment.account_id.clone(),
-                    runtime_from_assignment(&config, assignment, entries.get(&assignment.entry_id)),
+                    runtime_from_assignment(
+                        &config,
+                        assignment,
+                        entries.get(&assignment.entry_id).copied(),
+                    ),
                 )
             })
             .collect::<HashMap<_, _>>();
@@ -628,7 +632,9 @@ impl Gateway {
                     continue;
                 }
                 let entry = entries.get(&assignment.entry_id).copied();
-                let entry_health = health_by_id.get(&assignment.entry_id).copied();
+                let entry_health = health_by_id
+                    .get(assignment.entry_id.as_str())
+                    .copied();
                 runtime.binding_valid =
                     entry.is_some_and(|entry| entry.fingerprint == assignment.fingerprint);
                 runtime.upstream_proxy_url = entry.map(|entry| entry.proxy_url.clone());
@@ -1207,7 +1213,7 @@ listeners:
             .assign("account-a".to_string(), "http:18081".to_string(), None)
             .await
             .unwrap();
-        let second = gateway
+        let _second = gateway
             .assign("account-b".to_string(), "http:18082".to_string(), None)
             .await
             .unwrap();
