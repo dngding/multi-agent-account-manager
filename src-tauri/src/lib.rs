@@ -1007,7 +1007,20 @@ pub fn run() {
 
   builder
     .setup(|app| {
-      let app_data_dir = app.path().app_data_dir()?;
+      let app_data_dir = if let Some(override_dir) = std::env::var_os("DIEHAO_DATA_DIR") {
+        let path = std::path::PathBuf::from(override_dir);
+        if !path.is_absolute() {
+          return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DIEHAO_DATA_DIR 必须是绝对路径",
+          )
+          .into());
+        }
+        std::fs::create_dir_all(&path)?;
+        path
+      } else {
+        app.path().app_data_dir()?
+      };
       app.manage(ProxyGateAdapter::new(app_data_dir.clone()));
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
