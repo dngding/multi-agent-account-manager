@@ -1,18 +1,30 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EXE_OVERRIDE: &str = "PROXY_GATE_EXE";
 const CONFIG_OVERRIDE: &str = "PROXY_GATE_CONFIG";
 const POOL_OVERRIDE: &str = "DIEHAO_PROXY_POOL_FILE";
 const EXE_FILE: &str = "proxy-gate.exe";
 const CONFIG_FILE: &str = "proxy-gate.json";
+const CONTROL_FILE: &str = "proxy-gate-control.json";
 const STATUS_FILE: &str = "proxy-gate-status.json";
 const PROXY_POOL_SOURCE_FILE: &str = "proxy-pool-source.json";
+const CONTROL_PROTOCOL_VERSION: u64 = 1;
+const CONTROL_SCHEMA_VERSION: u64 = 1;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(30);
+const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +136,7 @@ pub struct ProxyGateRuntimeAssignment {
 pub struct ProxyGateAdapter {
   data_dir: PathBuf,
   managed_child: Mutex<Option<Child>>,
+  lifecycle: Mutex<()>,
 }
 
 impl ProxyGateAdapter {
@@ -131,6 +144,7 @@ impl ProxyGateAdapter {
     Self {
       data_dir,
       managed_child: Mutex::new(None),
+      lifecycle: Mutex::new(()),
     }
   }
 
@@ -139,7 +153,7 @@ impl ProxyGateAdapter {
     let config_path = self.config_path();
     let mut snapshot = ProxyGateSnapshot {
       available: exe_path.is_file(),
-      running: self.is_running(),
+      running: false,
       error: None,
       exe_path: exe_path.display().to_string(),
       config_path: config_path.display().to_string(),
@@ -165,109 +179,79 @@ impl ProxyGateAdapter {
         return snapshot;
       }
     };
-    snapshot.running = snapshot.running || listener_reachable(&config);
     snapshot.pool_path = config
       .pool_path
       .as_ref()
       .map(|path| path.display().to_string());
 
-    let inspected = match self.inspect_pool() {
-      Ok(inspected) => inspected,
+    let live_descriptor = match self.live_descriptor() {
+      Ok(descriptor) => {
+        snapshot.running = true;
+        Some(descriptor)
+      }
       Err(error) => {
-        snapshot.available = false;
-        snapshot.error = Some(error);
-        snapshot.assignments = assignments_without_pool(&config);
-        return snapshot;
+        if self.control_descriptor_path().exists() {
+          snapshot.error = Some(error);
+        }
+        None
       }
     };
+
+    let mut protocol_status = None;
+    let mut inspected = None;
+    if let Some(descriptor) = live_descriptor.as_ref() {
+      match self.rpc_call(descriptor, "system.snapshot", Map::new(), CONTROL_READ_TIMEOUT) {
+        Ok(value) => match serde_json::from_value::<SystemSnapshotOutput>(value) {
+          Ok(output) => protocol_status = Some(output.status),
+          Err(error) => {
+            snapshot.error = Some(format!("Proxy Gate 系统快照格式无效：{error}"));
+          }
+        },
+        Err(error) => {
+          snapshot.error = Some(error);
+        }
+      }
+      match self.rpc_call(
+        descriptor,
+        "pool.inspect",
+        Map::new(),
+        CONTROL_READ_TIMEOUT,
+      ) {
+        Ok(value) => match serde_json::from_value::<PoolSnapshotOutput>(value) {
+          Ok(output) => inspected = Some(output),
+          Err(error) => {
+            snapshot.error = Some(format!("Proxy Gate 代理池快照格式无效：{error}"));
+          }
+        },
+        Err(error) => {
+          snapshot.error = Some(error);
+        }
+      }
+    }
+
+    if inspected.is_none() {
+      match self.inspect_pool_via_cli() {
+        Ok(output) => inspected = Some(output),
+        Err(error) => {
+          snapshot.available = false;
+          snapshot.error.get_or_insert(error);
+          snapshot.assignments = assignments_without_pool(&config);
+          return snapshot;
+        }
+      }
+    }
+
+    let inspected = inspected.expect("inspection is populated above");
     if snapshot.pool_path.is_none() {
       snapshot.pool_path = inspected.source_path.clone();
     }
-
-    let status = self.read_status();
-    let runtime_by_account = status
-      .as_ref()
-      .map(|status| {
-        status
-          .assignments
-          .iter()
-          .map(|assignment| (assignment.account_id.as_str(), assignment))
-          .collect::<std::collections::HashMap<_, _>>()
-      })
-      .unwrap_or_default();
-    let runtime_by_entry = status
-      .as_ref()
-      .map(|status| {
-        status
-          .assignments
-          .iter()
-          .map(|assignment| (assignment.entry_id.as_str(), assignment))
-          .collect::<std::collections::HashMap<_, _>>()
-      })
-      .unwrap_or_default();
-
-    snapshot.entries = inspected
-      .entries
-      .iter()
-      .map(|entry| {
-        let runtime = runtime_by_entry.get(entry.id.as_str()).copied();
-        ProxyGateEntry {
-          entry_id: entry.id.clone(),
-          display_name: entry.label.clone(),
-          r#type: proxy_type(&entry.proxy_url),
-          fingerprint: entry.fingerprint.clone(),
-          chain_depth: None,
-          health: runtime.and_then(|item| item.health.clone()),
-          latency_ms: runtime.and_then(|item| item.latency_ms),
-          message: runtime.and_then(|item| item.error.clone()),
-        }
-      })
-      .collect();
-    sort_entries(&mut snapshot.entries);
-
-    let entries_by_id = inspected
-      .entries
-      .iter()
-      .map(|entry| (entry.id.as_str(), entry))
-      .collect::<std::collections::HashMap<_, _>>();
-    snapshot.assignments = config
-      .assignments
-      .iter()
-      .map(|assignment| {
-        let entry = entries_by_id.get(assignment.entry_id.as_str()).copied();
-        let runtime = runtime_by_account
-          .get(assignment.account_id.as_str())
-          .copied();
-        let binding_valid = entry.is_some_and(|entry| entry.fingerprint == assignment.fingerprint);
-        let (provider_id, uuid) = split_account_id(&assignment.account_id);
-        ProxyGateAssignment {
-          account_id: assignment.account_id.clone(),
-          provider_id,
-          uuid,
-          account_alias: None,
-          entry_id: assignment.entry_id.clone(),
-          display_name: assignment.label.clone(),
-          fingerprint: assignment.fingerprint.clone(),
-          port: assignment.port,
-          endpoint: format!("http://{}:{}", config.listen_host, assignment.port),
-          binding_valid,
-          allowed: runtime.map(|runtime| runtime.allowed),
-          health: runtime.and_then(|runtime| runtime.health.clone()),
-          latency_ms: runtime.and_then(|runtime| runtime.latency_ms),
-          error: if !binding_valid {
-            Some("代理入口定义已变化，需要重新确认绑定".to_string())
-          } else {
-            runtime.and_then(|runtime| runtime.error.clone())
-          },
-        }
-      })
-      .collect();
-    snapshot.assignments.sort_by(|left, right| {
-      left
-        .account_id
-        .cmp(&right.account_id)
-        .then(left.port.cmp(&right.port))
-    });
+    let status = protocol_status.or_else(|| self.read_status());
+    snapshot.entries = entries_from_pool(&inspected, status.as_ref());
+    snapshot.assignments = assignments_from_config_and_status(
+      &config,
+      &inspected.entries,
+      status.as_ref(),
+    );
     snapshot.status = status;
     snapshot
   }
@@ -291,7 +275,7 @@ impl ProxyGateAdapter {
     if !assignment.binding_valid {
       return Err("Proxy Gate 入口定义已变化，请重新确认绑定".to_string());
     }
-    if assignment.allowed == Some(false) {
+    if assignment.allowed != Some(true) {
       return Err(assignment
         .error
         .clone()
@@ -301,15 +285,13 @@ impl ProxyGateAdapter {
   }
 
   pub fn status(&self) -> Result<Option<ProxyGateStatus>, String> {
-    let path = self.status_path();
-    if !path.exists() {
-      return Ok(None);
+    if let Ok(descriptor) = self.live_descriptor() {
+      let value = self.rpc_call(&descriptor, "status.get", Map::new(), CONTROL_READ_TIMEOUT)?;
+      return serde_json::from_value(value)
+        .map(Some)
+        .map_err(|error| format!("Proxy Gate 状态格式无效：{error}"));
     }
-    let bytes =
-      fs::read(&path).map_err(|_| format!("无法读取 Proxy Gate 状态：{}", path.display()))?;
-    serde_json::from_slice(&bytes)
-      .map(Some)
-      .map_err(|_| format!("Proxy Gate 状态文件格式无效：{}", path.display()))
+    Ok(self.read_status())
   }
 
   pub fn probe_pool(&self) -> ProxyGateProbeSnapshot {
@@ -326,21 +308,33 @@ impl ProxyGateAdapter {
       ));
       return snapshot;
     }
-    if let Err(error) = self.ensure_config() {
+    if let Err(error) = self.start() {
       snapshot.error = Some(error);
       return snapshot;
     }
-    let output = match self.run_gate(&["list", "--json", "--concurrency", "16"]) {
-      Ok(output) => output,
+    let descriptor = match self.live_descriptor() {
+      Ok(descriptor) => descriptor,
       Err(error) => {
         snapshot.error = Some(error);
         return snapshot;
       }
     };
-    let parsed = match serde_json::from_str::<ListOutput>(&output) {
+    let value = match self.rpc_call(
+      &descriptor,
+      "pool.probe",
+      Map::new(),
+      CONTROL_PROBE_TIMEOUT,
+    ) {
+      Ok(value) => value,
+      Err(error) => {
+        snapshot.error = Some(error);
+        return snapshot;
+      }
+    };
+    let parsed = match serde_json::from_value::<ProbeOutput>(value) {
       Ok(parsed) => parsed,
       Err(error) => {
-        snapshot.error = Some(format!("Proxy Gate 返回的健康检测 JSON 无效：{error}"));
+        snapshot.error = Some(format!("Proxy Gate 健康检测结果格式无效：{error}"));
         return snapshot;
       }
     };
@@ -348,7 +342,7 @@ impl ProxyGateAdapter {
       .entries
       .iter()
       .map(|entry| (entry.id.as_str(), entry))
-      .collect::<std::collections::HashMap<_, _>>();
+      .collect::<HashMap<_, _>>();
     snapshot.entries = parsed
       .health
       .into_iter()
@@ -379,7 +373,16 @@ impl ProxyGateAdapter {
   }
 
   pub fn start(&self) -> Result<(), String> {
-    self.stop()?;
+    let _lifecycle = self
+      .lifecycle
+      .lock()
+      .map_err(|_| "Proxy Gate 生命周期锁不可用".to_string())?;
+    if self.live_descriptor().is_ok() {
+      self.reap_managed_child();
+      return Ok(());
+    }
+    self.reap_managed_child();
+
     let exe_path = self.exe_path();
     if !exe_path.is_file() {
       return Err(format!(
@@ -403,43 +406,65 @@ impl ProxyGateAdapter {
     configure_hidden_process(&mut command);
     let mut child = command
       .spawn()
-      .map_err(|error| format!("无法启动 Proxy Gate：{}（{}）", exe_path.display(), error))?;
-    std::thread::sleep(Duration::from_millis(350));
-    if let Some(status) = child
-      .try_wait()
-      .map_err(|_| "无法检查 Proxy Gate 启动状态".to_string())?
-    {
-      return Err(format!("Proxy Gate 启动后立即退出：{status}"));
+      .map_err(|error| format!("无法启动 Proxy Gate：{}（{error}）", exe_path.display()))?;
+
+    let deadline = Instant::now() + PROCESS_START_TIMEOUT;
+    loop {
+      if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("Proxy Gate 启动后立即退出：{status}"));
+      }
+      if self.live_descriptor().is_ok() {
+        let mut managed = self
+          .managed_child
+          .lock()
+          .map_err(|_| "Proxy Gate 进程状态锁不可用".to_string())?;
+        *managed = Some(child);
+        return Ok(());
+      }
+      if Instant::now() >= deadline {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+          "Proxy Gate 未能在 {} 秒内建立 PGCP/1 控制面",
+          PROCESS_START_TIMEOUT.as_secs()
+        ));
+      }
+      std::thread::sleep(Duration::from_millis(100));
     }
-    let mut managed = self
-      .managed_child
-      .lock()
-      .map_err(|_| "Proxy Gate 进程状态锁不可用".to_string())?;
-    *managed = Some(child);
-    Ok(())
   }
 
   pub fn stop(&self) -> Result<(), String> {
-    let mut managed = self
-      .managed_child
+    let _lifecycle = self
+      .lifecycle
       .lock()
-      .map_err(|_| "Proxy Gate 进程状态锁不可用".to_string())?;
-    let Some(mut child) = managed.take() else {
-      drop(managed);
-      if self.externally_running() {
-        return Err("Proxy Gate 正由托盘或其他进程运行，请从对应托盘退出后再重试".to_string());
+      .map_err(|_| "Proxy Gate 生命周期锁不可用".to_string())?;
+    let live_descriptor = self.live_descriptor().ok();
+    let shutdown_result = live_descriptor.as_ref().map(|descriptor| {
+      self.rpc_call(descriptor, "system.shutdown", Map::new(), CONTROL_READ_TIMEOUT)
+    });
+    let shutdown_error = shutdown_result
+      .as_ref()
+      .and_then(|result| result.as_ref().err().cloned());
+
+    if live_descriptor.is_some() {
+      let deadline = Instant::now() + PROCESS_STOP_TIMEOUT;
+      while Instant::now() < deadline && self.live_descriptor().is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
       }
-      return Ok(());
-    };
-    match child.try_wait() {
-      Ok(Some(_)) => return Ok(()),
-      Ok(None) => {}
-      Err(_) => return Err("无法检查 Proxy Gate 进程状态".to_string()),
     }
-    child
-      .kill()
-      .map_err(|_| "无法停止 Proxy Gate 进程".to_string())?;
-    let _ = child.wait();
+
+    let controlled_process_stopped = self.live_descriptor().is_err();
+    let managed_child_running = self.managed_child_is_running();
+    if managed_child_running {
+      self.kill_managed_child()?;
+    } else if !controlled_process_stopped {
+      let detail = shutdown_error
+        .unwrap_or_else(|| "Proxy Gate 在 shutdown 后仍未退出".to_string());
+      return Err(format!(
+        "无法停止由其他进程运行的 Proxy Gate：{detail}。已避免强制结束外部进程"
+      ));
+    }
+    self.reap_managed_child();
     Ok(())
   }
 
@@ -455,50 +480,50 @@ impl ProxyGateAdapter {
     if entry_id.trim().is_empty() {
       return Err("请选择一个代理池入口".to_string());
     }
-    if self.externally_running() {
-      return Err(
-        "Proxy Gate 正由托盘或其他进程运行。请先退出该进程，再由叠号启动并绑定账号".to_string(),
-      );
-    }
-    self.ensure_config()?;
-    let was_running = self.is_running();
+    self.start()?;
+    let descriptor = self.require_live_descriptor()?;
     let account_id = gate_account_id(provider_id, uuid);
-    self.run_gate(&["assign", &account_id, entry_id])?;
-    let restart_result = if was_running { self.start() } else { Ok(()) };
-    if let Err(error) = restart_result {
-      let _ = self.run_gate(&["unassign", &account_id]);
-      return Err(error);
-    }
-    let snapshot = self.snapshot();
-    snapshot
-      .assignments
-      .into_iter()
-      .find(|assignment| assignment.account_id == account_id)
-      .ok_or_else(|| "Proxy Gate 已执行绑定，但无法读取绑定结果".to_string())
+    let mut params = Map::new();
+    params.insert("accountId".to_string(), Value::String(account_id.clone()));
+    params.insert(
+      "entryId".to_string(),
+      Value::String(entry_id.trim().to_string()),
+    );
+    let value = self.rpc_call(
+      &descriptor,
+      "assignment.assign",
+      params,
+      CONTROL_PROBE_TIMEOUT,
+    )?;
+    let output: AssignOutput = serde_json::from_value(value)
+      .map_err(|error| format!("Proxy Gate 绑定结果格式无效：{error}"))?;
+    assignment_from_runtime(&output.assignment).ok_or_else(|| {
+      format!(
+        "Proxy Gate 已执行绑定，但无法解析账号 {} 的结果",
+        account_id
+      )
+    })
   }
 
   pub fn unassign(&self, provider_id: &str, uuid: &str) -> Result<(), String> {
-    if self.externally_running() {
-      return Err(
-        "Proxy Gate 正由托盘或其他进程运行。请先退出该进程，再由叠号解除绑定".to_string(),
-      );
+    if provider_id.trim().is_empty() || uuid.trim().is_empty() {
+      return Err("providerId 和 uuid 不能为空".to_string());
     }
-    self.ensure_config()?;
-    let was_running = self.is_running();
+    self.start()?;
+    let descriptor = self.require_live_descriptor()?;
     let account_id = gate_account_id(provider_id, uuid);
-    self.run_gate(&["unassign", &account_id])?;
-    if was_running {
-      self.start()?;
-    }
+    let mut params = Map::new();
+    params.insert("accountId".to_string(), Value::String(account_id));
+    self.rpc_call(
+      &descriptor,
+      "assignment.unassign",
+      params,
+      CONTROL_READ_TIMEOUT,
+    )?;
     Ok(())
   }
 
   pub fn set_pool_source(&self, source_path: &str) -> Result<(), String> {
-    if self.externally_running() {
-      return Err(
-        "Proxy Gate 正由托盘或其他进程运行。请先退出该进程，再由叠号切换代理池".to_string(),
-      );
-    }
     let source = if source_path.trim().is_empty() {
       let discovered = self.discovered_pool_paths()?;
       match discovered.as_slice() {
@@ -518,19 +543,128 @@ impl ProxyGateAdapter {
     } else {
       normalized_file(source_path)?
     };
-    let mut config = self.ensure_config()?;
-    if !config.assignments.is_empty() {
-      return Err("Proxy Gate 已有账号绑定。请先逐账号解除绑定，再更换代理池来源。".to_string());
-    }
-    config.pool_path = Some(source);
-    self.save_config(&config)?;
-    if self.is_running() {
-      self.start()?;
+    self.start()?;
+    let descriptor = self.require_live_descriptor()?;
+    let mut params = Map::new();
+    params.insert(
+      "sourcePath".to_string(),
+      Value::String(source.display().to_string()),
+    );
+    self.rpc_call(
+      &descriptor,
+      "pool.setSource",
+      params,
+      CONTROL_READ_TIMEOUT,
+    )?;
+    self.save_pool_selection(&source)?;
+    Ok(())
+  }
+
+  fn require_live_descriptor(&self) -> Result<ControlDescriptor, String> {
+    self
+      .live_descriptor()
+      .map_err(|error| format!("Proxy Gate PGCP/1 控制面不可用：{error}"))
+  }
+
+  fn live_descriptor(&self) -> Result<ControlDescriptor, String> {
+    let descriptor = self.read_control_descriptor()?;
+    self.probe_control_hello(&descriptor)?;
+    Ok(descriptor)
+  }
+
+  fn read_control_descriptor(&self) -> Result<ControlDescriptor, String> {
+    let path = self.control_descriptor_path();
+    let bytes = fs::read(&path)
+      .map_err(|_| format!("无法读取 Proxy Gate 控制描述文件：{}", path.display()))?;
+    let descriptor: ControlDescriptor = serde_json::from_slice(&bytes)
+      .map_err(|_| format!("Proxy Gate 控制描述文件格式无效：{}", path.display()))?;
+    descriptor.validate()?;
+    Ok(descriptor)
+  }
+
+  fn probe_control_hello(&self, descriptor: &ControlDescriptor) -> Result<(), String> {
+    let mut stream = connect_control(descriptor)?;
+    write_json_line(
+      &mut stream,
+      &json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "system.hello",
+        "params": hello_params(descriptor),
+      }),
+    )?;
+    let mut reader = BufReader::new(stream);
+    let response = read_response(&mut reader, 1)?;
+    let protocol = response
+      .get("protocol")
+      .and_then(Value::as_str)
+      .unwrap_or_default();
+    let instance_id = response
+      .get("instanceId")
+      .and_then(Value::as_str)
+      .unwrap_or_default();
+    if protocol != "PGCP/1" || instance_id != descriptor.instance_id {
+      return Err("Proxy Gate 控制面 hello 身份不匹配".to_string());
     }
     Ok(())
   }
 
-  fn inspect_pool(&self) -> Result<InspectOutput, String> {
+  fn rpc_call(
+    &self,
+    descriptor: &ControlDescriptor,
+    method: &str,
+    params: Map<String, Value>,
+    timeout: Duration,
+  ) -> Result<Value, String> {
+    descriptor.validate()?;
+    if !matches!(
+      method,
+      "system.snapshot"
+        | "status.get"
+        | "pool.inspect"
+        | "pool.probe"
+        | "pool.setSource"
+        | "assignment.assign"
+        | "assignment.unassign"
+        | "system.shutdown"
+    ) {
+      return Err(format!("PGCP/1 客户端不接受未知方法：{method}"));
+    }
+    let mut stream = connect_control(descriptor)?;
+    write_json_line(
+      &mut stream,
+      &json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "system.hello",
+        "params": hello_params(descriptor),
+      }),
+    )?;
+    let mut reader = BufReader::new(stream);
+    read_response(&mut reader, 1)?;
+
+    let read_timeout = if timeout > CONTROL_READ_TIMEOUT {
+      timeout
+    } else {
+      CONTROL_READ_TIMEOUT
+    };
+    reader
+      .get_mut()
+      .set_read_timeout(Some(read_timeout))
+      .map_err(|_| "无法设置 Proxy Gate 控制面读取超时".to_string())?;
+    write_json_line(
+      reader.get_mut(),
+      &json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params,
+      }),
+    )?;
+    read_response(&mut reader, 2)
+  }
+
+  fn inspect_pool_via_cli(&self) -> Result<PoolSnapshotOutput, String> {
     let output = self.run_gate(&["inspect", "--json"])?;
     serde_json::from_str(&output)
       .map_err(|error| format!("Proxy Gate 返回的代理池 JSON 无效：{error}"))
@@ -570,14 +704,7 @@ impl ProxyGateAdapter {
   fn ensure_config(&self) -> Result<GateConfig, String> {
     let path = self.config_path();
     if path.exists() {
-      let mut config = read_config(&path)?;
-      if config.pool_path.is_none() {
-        config.pool_path = self.selected_pool_path();
-        if config.pool_path.is_some() {
-          self.save_config(&config)?;
-        }
-      }
-      return Ok(config);
+      return read_config(&path);
     }
     let config = GateConfig {
       version: 1,
@@ -595,7 +722,7 @@ impl ProxyGateAdapter {
       allow_handshake_only: true,
       assignments: Vec::new(),
     };
-    self.save_config(&config)?;
+    save_json_file(&path, &config)?;
     Ok(config)
   }
 
@@ -612,24 +739,20 @@ impl ProxyGateAdapter {
     normalized_file(&selection.source_path).ok()
   }
 
-  fn save_config(&self, config: &GateConfig) -> Result<(), String> {
-    let path = self.config_path();
-    if let Some(parent) = path.parent() {
-      fs::create_dir_all(parent)
-        .map_err(|_| format!("无法创建 Proxy Gate 配置目录：{}", parent.display()))?;
-    }
-    let bytes =
-      serde_json::to_vec_pretty(config).map_err(|_| "无法序列化 Proxy Gate 配置".to_string())?;
-    let temp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, bytes).map_err(|_| "无法写入 Proxy Gate 配置".to_string())?;
-    if path.exists() {
-      fs::remove_file(&path).map_err(|_| "无法替换 Proxy Gate 配置".to_string())?;
-    }
-    fs::rename(&temp, &path).map_err(|_| "无法保存 Proxy Gate 配置".to_string())
+  fn save_pool_selection(&self, source: &Path) -> Result<(), String> {
+    save_json_file(
+      &self.data_dir.join(PROXY_POOL_SOURCE_FILE),
+      &ProxyPoolSource {
+        version: 1,
+        source_path: source.display().to_string(),
+      },
+    )
   }
 
   fn read_status(&self) -> Option<ProxyGateStatus> {
-    self.status().ok().flatten()
+    let path = self.status_path();
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
   }
 
   fn discovered_pool_paths(&self) -> Result<Vec<PathBuf>, String> {
@@ -642,7 +765,7 @@ impl ProxyGateAdapter {
       .collect()
   }
 
-  fn is_running(&self) -> bool {
+  fn managed_child_is_running(&self) -> bool {
     let Ok(mut managed) = self.managed_child.lock() else {
       return false;
     };
@@ -658,14 +781,37 @@ impl ProxyGateAdapter {
     }
   }
 
-  fn externally_running(&self) -> bool {
-    if self.is_running() {
-      return false;
+  fn reap_managed_child(&self) {
+    let Ok(mut managed) = self.managed_child.lock() else {
+      return;
+    };
+    let Some(child) = managed.as_mut() else {
+      return;
+    };
+    match child.try_wait() {
+      Ok(Some(_)) | Err(_) => {
+        *managed = None;
+      }
+      Ok(None) => {}
     }
-    self
-      .ensure_config()
-      .ok()
-      .is_some_and(|config| listener_reachable(&config))
+  }
+
+  fn kill_managed_child(&self) -> Result<(), String> {
+    let mut managed = self
+      .managed_child
+      .lock()
+      .map_err(|_| "Proxy Gate 进程状态锁不可用".to_string())?;
+    let Some(mut child) = managed.take() else {
+      return Ok(());
+    };
+    if let Ok(Some(_)) = child.try_wait() {
+      return Ok(());
+    }
+    child
+      .kill()
+      .map_err(|_| "无法结束本进程启动的 Proxy Gate".to_string())?;
+    let _ = child.wait();
+    Ok(())
   }
 
   fn exe_path(&self) -> PathBuf {
@@ -683,12 +829,53 @@ impl ProxyGateAdapter {
   fn status_path(&self) -> PathBuf {
     self.config_path().with_file_name(STATUS_FILE)
   }
+
+  fn control_descriptor_path(&self) -> PathBuf {
+    self.config_path().with_file_name(CONTROL_FILE)
+  }
 }
 
 impl Drop for ProxyGateAdapter {
   fn drop(&mut self) {
     // The managed process intentionally outlives this adapter so account traffic
     // is not cut when the management window is recreated. Users stop it explicitly.
+  }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlDescriptor {
+  schema_version: u64,
+  protocol_version: u64,
+  transport: String,
+  host: String,
+  port: u16,
+  token: String,
+  instance_id: String,
+  pid: u32,
+  started_at_ms: u64,
+}
+
+impl ControlDescriptor {
+  fn validate(&self) -> Result<(), String> {
+    if self.schema_version != CONTROL_SCHEMA_VERSION
+      || self.protocol_version != CONTROL_PROTOCOL_VERSION
+    {
+      return Err(format!(
+        "不支持的 PGCP 描述版本 schema={} protocol={}",
+        self.schema_version, self.protocol_version
+      ));
+    }
+    if self.transport != "tcp-jsonl" || self.host != "127.0.0.1" || self.port == 0 {
+      return Err("Proxy Gate 控制面必须使用 127.0.0.1 TCP JSON Lines".to_string());
+    }
+    if !is_lower_hex(&self.token, 64) || !is_lower_hex(&self.instance_id, 32) {
+      return Err("Proxy Gate 控制描述中的 token 或 instanceId 格式无效".to_string());
+    }
+    if self.pid == 0 || self.started_at_ms == 0 {
+      return Err("Proxy Gate 控制描述中的进程身份无效".to_string());
+    }
+    Ok(())
   }
 }
 
@@ -726,8 +913,9 @@ struct GateConfigAssignment {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InspectOutput {
+struct PoolSnapshotOutput {
   source_path: Option<String>,
+  revision: String,
   entries: Vec<PoolEntry>,
 }
 
@@ -742,7 +930,7 @@ struct PoolEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListOutput {
+struct ProbeOutput {
   revision: String,
   entries: Vec<PoolEntry>,
   health: Vec<ListHealthEntry>,
@@ -755,6 +943,18 @@ struct ListHealthEntry {
   status: String,
   latency_ms: u64,
   message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemSnapshotOutput {
+  status: ProxyGateStatus,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignOutput {
+  assignment: ProxyGateRuntimeAssignment,
 }
 
 fn read_config(path: &Path) -> Result<GateConfig, String> {
@@ -772,6 +972,289 @@ fn read_config(path: &Path) -> Result<GateConfig, String> {
     return Err("Proxy Gate 端口范围无效".to_string());
   }
   Ok(config)
+}
+
+fn save_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+  if let Some(parent) = path.parent() {
+    fs::create_dir_all(parent)
+      .map_err(|_| format!("无法创建 Proxy Gate 配置目录：{}", parent.display()))?;
+  }
+  let bytes =
+    serde_json::to_vec_pretty(value).map_err(|_| "无法序列化 Proxy Gate 配置".to_string())?;
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_nanos();
+  let temp = path.with_extension(format!("json.{}-{nonce}.tmp", std::process::id()));
+  fs::write(&temp, bytes).map_err(|_| "无法写入 Proxy Gate 临时配置".to_string())?;
+  if path.exists() {
+    fs::remove_file(path).map_err(|_| "无法替换 Proxy Gate 配置".to_string())?;
+  }
+  fs::rename(&temp, path).map_err(|_| "无法保存 Proxy Gate 配置".to_string())
+}
+
+fn connect_control(descriptor: &ControlDescriptor) -> Result<TcpStream, String> {
+  let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), descriptor.port);
+  let stream = TcpStream::connect_timeout(&address, CONTROL_CONNECT_TIMEOUT)
+    .map_err(|_| "无法连接 Proxy Gate PGCP/1 控制面".to_string())?;
+  stream
+    .set_read_timeout(Some(CONTROL_READ_TIMEOUT))
+    .map_err(|_| "无法设置 Proxy Gate 控制面读取超时".to_string())?;
+  stream
+    .set_write_timeout(Some(CONTROL_READ_TIMEOUT))
+    .map_err(|_| "无法设置 Proxy Gate 控制面写入超时".to_string())?;
+  stream
+    .set_nodelay(true)
+    .map_err(|_| "无法设置 Proxy Gate 控制面 TCP_NODELAY".to_string())?;
+  Ok(stream)
+}
+
+fn hello_params(descriptor: &ControlDescriptor) -> Value {
+  json!({
+    "token": descriptor.token,
+    "instanceId": descriptor.instance_id,
+    "protocolVersion": descriptor.protocol_version,
+  })
+}
+
+fn write_json_line(stream: &mut TcpStream, value: &Value) -> Result<(), String> {
+  let mut bytes =
+    serde_json::to_vec(value).map_err(|_| "无法序列化 PGCP/1 请求".to_string())?;
+  bytes.push(b'\n');
+  stream
+    .write_all(&bytes)
+    .and_then(|_| stream.flush())
+    .map_err(|_| "写入 Proxy Gate PGCP/1 请求失败".to_string())
+}
+
+fn read_response(
+  reader: &mut BufReader<TcpStream>,
+  expected_id: u64,
+) -> Result<Value, String> {
+  let line = read_limited_line(reader)?;
+  let response: Value = serde_json::from_slice(&line)
+    .map_err(|_| "Proxy Gate 返回了无效的 PGCP/1 JSON".to_string())?;
+  let object = response
+    .as_object()
+    .ok_or_else(|| "Proxy Gate PGCP/1 响应不是对象".to_string())?;
+  if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    return Err("Proxy Gate PGCP/1 响应缺少 jsonrpc=2.0".to_string());
+  }
+  if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
+    return Err("Proxy Gate PGCP/1 响应 ID 不匹配".to_string());
+  }
+  if let Some(error) = object.get("error") {
+    let message = error
+      .get("message")
+      .and_then(Value::as_str)
+      .unwrap_or("unknown control error");
+    let code = error
+      .get("data")
+      .and_then(Value::as_object)
+      .and_then(|data| data.get("code"))
+      .and_then(Value::as_str)
+      .unwrap_or("PG-PROTO-001");
+    return Err(format!("Proxy Gate 控制请求失败 [{code}]：{message}"));
+  }
+  object
+    .get("result")
+    .cloned()
+    .ok_or_else(|| "Proxy Gate PGCP/1 响应缺少 result".to_string())
+}
+
+fn read_limited_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, String> {
+  let mut frame = Vec::new();
+  loop {
+    let available = reader
+      .fill_buf()
+      .map_err(|_| "读取 Proxy Gate PGCP/1 响应失败".to_string())?;
+    if available.is_empty() {
+      return Err("Proxy Gate 在响应完成前关闭了控制连接".to_string());
+    }
+    let take = available
+      .iter()
+      .position(|byte| *byte == b'\n')
+      .map(|position| position + 1)
+      .unwrap_or(available.len());
+    if frame.len() + take > MAX_CONTROL_RESPONSE_BYTES {
+      return Err("Proxy Gate PGCP/1 响应超过 4 MiB 上限".to_string());
+    }
+    let has_newline = available.get(take.saturating_sub(1)) == Some(&b'\n');
+    frame.extend_from_slice(&available[..take]);
+    reader.consume(take);
+    if has_newline {
+      break;
+    }
+  }
+  while frame.last().is_some_and(|byte| *byte == b'\n' || *byte == b'\r') {
+    frame.pop();
+  }
+  Ok(frame)
+}
+
+fn entries_from_pool(
+  inspected: &PoolSnapshotOutput,
+  status: Option<&ProxyGateStatus>,
+) -> Vec<ProxyGateEntry> {
+  let runtime_by_entry = status
+    .map(|status| {
+      status
+        .assignments
+        .iter()
+        .map(|assignment| (assignment.entry_id.as_str(), assignment))
+        .collect::<HashMap<_, _>>()
+    })
+    .unwrap_or_default();
+  let mut entries = inspected
+    .entries
+    .iter()
+    .map(|entry| {
+      let runtime = runtime_by_entry.get(entry.id.as_str()).copied();
+      ProxyGateEntry {
+        entry_id: entry.id.clone(),
+        display_name: entry.label.clone(),
+        r#type: proxy_type(&entry.proxy_url),
+        fingerprint: entry.fingerprint.clone(),
+        chain_depth: None,
+        health: runtime.and_then(|item| item.health.clone()),
+        latency_ms: runtime.and_then(|item| item.latency_ms),
+        message: runtime.and_then(|item| item.error.clone()),
+      }
+    })
+    .collect::<Vec<_>>();
+  sort_entries(&mut entries);
+  entries
+}
+
+fn assignments_from_config_and_status(
+  config: &GateConfig,
+  entries: &[PoolEntry],
+  status: Option<&ProxyGateStatus>,
+) -> Vec<ProxyGateAssignment> {
+  let entries_by_id = entries
+    .iter()
+    .map(|entry| (entry.id.as_str(), entry))
+    .collect::<HashMap<_, _>>();
+  let runtime_by_account = status
+    .map(|status| {
+      status
+        .assignments
+        .iter()
+        .map(|assignment| (assignment.account_id.as_str(), assignment))
+        .collect::<HashMap<_, _>>()
+    })
+    .unwrap_or_default();
+  let config_by_account = config
+    .assignments
+    .iter()
+    .map(|assignment| (assignment.account_id.as_str(), assignment))
+    .collect::<HashMap<_, _>>();
+  let mut account_ids = config
+    .assignments
+    .iter()
+    .map(|assignment| assignment.account_id.clone())
+    .collect::<HashSet<_>>();
+  if let Some(status) = status {
+    account_ids.extend(
+      status
+        .assignments
+        .iter()
+        .map(|assignment| assignment.account_id.clone()),
+    );
+  }
+
+  let mut assignments = account_ids
+    .into_iter()
+    .filter_map(|account_id| {
+      let configured = config_by_account.get(account_id.as_str()).copied();
+      let runtime = runtime_by_account.get(account_id.as_str()).copied();
+      let entry_id = runtime
+        .map(|item| item.entry_id.clone())
+        .or_else(|| configured.map(|item| item.entry_id.clone()))?;
+      let fingerprint = runtime
+        .map(|item| item.fingerprint.clone())
+        .or_else(|| configured.map(|item| item.fingerprint.clone()))
+        .unwrap_or_default();
+      let display_name = runtime
+        .map(|item| item.label.clone())
+        .or_else(|| configured.map(|item| item.label.clone()))
+        .or_else(|| {
+          entries_by_id
+            .get(entry_id.as_str())
+            .map(|entry| entry.label.clone())
+        })
+        .unwrap_or_else(|| entry_id.clone());
+      let endpoint = runtime
+        .map(|item| item.endpoint.clone())
+        .filter(|item| !item.is_empty())
+        .or_else(|| {
+          configured.map(|item| format!("http://{}:{}", config.listen_host, item.port))
+        })
+        .unwrap_or_default();
+      let port = configured
+        .map(|item| item.port)
+        .or_else(|| port_from_endpoint(&endpoint))
+        .unwrap_or(0);
+      let binding_valid = runtime
+        .map(|item| item.binding_valid)
+        .unwrap_or_else(|| {
+          entries_by_id
+            .get(entry_id.as_str())
+            .is_some_and(|entry| entry.fingerprint == fingerprint)
+        });
+      let (provider_id, uuid) = split_account_id(&account_id);
+      let mut error = runtime.and_then(|item| item.error.clone());
+      if !binding_valid && error.is_none() {
+        error = Some("代理入口定义已变化，需要重新确认绑定".to_string());
+      }
+      Some(ProxyGateAssignment {
+        account_id,
+        provider_id,
+        uuid,
+        account_alias: None,
+        entry_id,
+        display_name,
+        fingerprint,
+        port,
+        endpoint,
+        binding_valid,
+        allowed: runtime.map(|item| item.allowed),
+        health: runtime.and_then(|item| item.health.clone()),
+        latency_ms: runtime.and_then(|item| item.latency_ms),
+        error,
+      })
+    })
+    .collect::<Vec<_>>();
+  assignments.sort_by(|left, right| {
+    left
+      .account_id
+      .cmp(&right.account_id)
+      .then(left.port.cmp(&right.port))
+  });
+  assignments
+}
+
+fn assignment_from_runtime(
+  assignment: &ProxyGateRuntimeAssignment,
+) -> Option<ProxyGateAssignment> {
+  let port = port_from_endpoint(&assignment.endpoint)?;
+  let (provider_id, uuid) = split_account_id(&assignment.account_id);
+  Some(ProxyGateAssignment {
+    account_id: assignment.account_id.clone(),
+    provider_id,
+    uuid,
+    account_alias: None,
+    entry_id: assignment.entry_id.clone(),
+    display_name: assignment.label.clone(),
+    fingerprint: assignment.fingerprint.clone(),
+    port,
+    endpoint: assignment.endpoint.clone(),
+    binding_valid: assignment.binding_valid,
+    allowed: Some(assignment.allowed),
+    health: assignment.health.clone(),
+    latency_ms: assignment.latency_ms,
+    error: assignment.error.clone(),
+  })
 }
 
 fn assignments_without_pool(config: &GateConfig) -> Vec<ProxyGateAssignment> {
@@ -822,6 +1305,10 @@ fn proxy_type(proxy_url: &str) -> String {
     .unwrap_or_else(|| "proxy".to_string())
 }
 
+fn port_from_endpoint(endpoint: &str) -> Option<u16> {
+  url::Url::parse(endpoint).ok()?.port()
+}
+
 fn sort_entries(entries: &mut [ProxyGateEntry]) {
   entries.sort_by(|left, right| {
     health_rank(left.health.as_deref())
@@ -857,19 +1344,11 @@ fn normalized_file(raw: &str) -> Result<PathBuf, String> {
   Ok(canonical)
 }
 
-fn listener_reachable(config: &GateConfig) -> bool {
-  let ip = match config.listen_host.as_str() {
-    "127.0.0.1" => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    "::1" => IpAddr::V6(Ipv6Addr::LOCALHOST),
-    _ => return false,
-  };
-  config.assignments.iter().any(|assignment| {
-    TcpStream::connect_timeout(
-      &SocketAddr::new(ip, assignment.port),
-      Duration::from_millis(120),
-    )
-    .is_ok()
-  })
+fn is_lower_hex(value: &str, expected_len: usize) -> bool {
+  value.len() == expected_len
+    && value
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(windows)]
@@ -884,7 +1363,8 @@ fn configure_hidden_process(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
   use super::{
-    gate_account_id, health_rank, proxy_type, sort_entries, split_account_id, ProxyGateEntry,
+    gate_account_id, health_rank, is_lower_hex, port_from_endpoint, proxy_type, sort_entries,
+    split_account_id, ProxyGateEntry,
   };
 
   #[test]
@@ -900,6 +1380,14 @@ mod tests {
   fn proxy_types_are_derived_from_url() {
     assert_eq!(proxy_type("socks5://127.0.0.1:7891"), "socks5");
     assert_eq!(proxy_type("http://127.0.0.1:7891"), "http");
+    assert_eq!(port_from_endpoint("http://127.0.0.1:19100"), Some(19100));
+  }
+
+  #[test]
+  fn descriptor_tokens_require_lowercase_hex_lengths() {
+    assert!(is_lower_hex(&"a".repeat(64), 64));
+    assert!(!is_lower_hex(&"A".repeat(64), 64));
+    assert!(!is_lower_hex(&"a".repeat(63), 64));
   }
 
   #[test]

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod autostart;
 mod config;
+mod control;
 mod gateway;
 #[cfg(windows)]
 mod tray;
@@ -10,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::{Assignment, GateConfig};
+use control::ControlServer;
 use gateway::Gateway;
 use maam_proxy_core::{discover_sources, load_pool, probe_entries, EntryHealth, HealthStatus};
 
@@ -272,22 +274,43 @@ fn unassign(config_path: PathBuf, account_id: String) -> Result<()> {
 }
 
 async fn run(config_path: PathBuf) -> Result<()> {
-    let gateway = Gateway::start(config_path).await?;
-    println!("Proxy Gate 已启动，按 Ctrl+C 停止");
-    gateway.wait_forever().await
+    let gateway = Gateway::start(config_path.clone()).await?;
+    let control = ControlServer::start(gateway.clone(), &config_path).await?;
+    let descriptor = control.descriptor();
+    println!(
+        "Proxy Gate 已启动，PGCP/1 控制端口 127.0.0.1:{}，按 Ctrl+C 停止",
+        descriptor.port
+    );
+    let result = gateway.wait_forever().await;
+    drop(control);
+    result
 }
 
 #[cfg(windows)]
 async fn run_tray(config_path: PathBuf) -> Result<()> {
     let gateway = Gateway::start(config_path.clone()).await?;
+    let control = ControlServer::start(gateway.clone(), &config_path).await?;
+    let descriptor = control.descriptor();
+    println!(
+        "Proxy Gate 托盘已启动，PGCP/1 控制端口 127.0.0.1:{}",
+        descriptor.port
+    );
     let config_path = config_path
         .canonicalize()
         .with_context(|| format!("无法解析配置文件路径 {}", config_path.display()))?;
-    tokio::task::spawn_blocking(move || tray::run(&config_path))
-        .await
-        .context("托盘线程异常退出")??;
-    drop(gateway);
-    Ok(())
+    let mut tray_task = tokio::task::spawn_blocking(move || tray::run(&config_path));
+    let result = tokio::select! {
+        tray_result = &mut tray_task => {
+            tray_result.context("托盘线程异常退出")?
+        }
+        gateway_result = gateway.wait_forever() => {
+            tray::request_exit();
+            let _ = tray_task.await;
+            gateway_result
+        }
+    };
+    drop(control);
+    result
 }
 
 #[cfg(not(windows))]

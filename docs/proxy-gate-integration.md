@@ -1,9 +1,10 @@
 # Proxy Gate 接入说明
 
-当前 Windows 版把代理池解析、静态链校验、健康检测和每账号固定端口拆到独立的
-`proxy-gate.exe`。叠号只保存账号关系、调用 Gate CLI，并在打开账号前执行原有
-代理预检。代理池内部变化不会污染主程序，后续跟随上游版本时只需保留少量
-Tauri 命令和前端入口。
+当前 Windows 版已适配 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)
+上游 **v0.2.4**，把代理池解析、静态链校验、健康检测和每账号固定端口拆到独立的
+`proxy-gate.exe`。叠号通过稳定的 **PGCP/1** 本机控制协议管理 Gate，并在打开账号前
+执行代理预检。代理池内部变化不会污染主程序，后续跟随上游版本时只需维护少量
+Tauri 命令、前端入口和控制协议适配。
 
 ## 安装
 
@@ -52,6 +53,22 @@ $env:PROXY_GATE_CONFIG = "C:\path\to\proxy-gate.json"
 6. 打开账号时仍会重新预检；Gate 不可用、上游断线或指纹变化都会阻断，不会直连回退。
 
 账号 ID 使用 `providerId:uuid`，因此 Muse 和其他服务的同名 UUID 不会串绑。
+新增账号在创建前还没有 UUID，因此当前只在已有账号的“修改代理”中提供 Gate。
+可先创建账号，再打开账号设置完成绑定。
+
+## 本机控制协议 PGCP/1
+
+`proxy-gate.exe run` 与 Windows 托盘模式都会启动同一套 PGCP/1 控制服务：
+
+- 控制面只监听 `127.0.0.1`，端口随机分配。
+- 启动后在同目录原子写入 `proxy-gate-control.json`，内含 protocol 版本、动态端口、
+  一次性实例 ID 和随机 bearer token。
+- 每次连接先执行 `system.hello`，再执行至多一个业务命令。
+- 绑定、解绑、代理池切换、状态读取和健康检测均通过该协议完成。
+- 托盘版与叠号可以同时运行；叠号会复用已运行实例，不会另起重复 Gate。
+
+协议、方法、错误码和并发语义见
+[`proxy-gate/docs/control-protocol-v1.md`](../proxy-gate/docs/control-protocol-v1.md)。
 
 ## 每周代理池更新
 
@@ -62,16 +79,24 @@ Gate 按 `healthIntervalSeconds` 热重载 `sidecar.yaml`：
   该账号端点返回 HTTP 503，已有隧道立即关闭。
 - 用户重新选择同一入口并确认后，新指纹才会写入绑定。
 - 删除入口同样会被阻断。
+- 从叠号切换代理由 Gate 热更新，不需要重启代理池或 Gate 进程。
 
 这是故意设计的 fail-closed 行为，避免每周更新后静默把账号切到未经确认的新链路。
 
-## 托盘与叠号托管二选一
+## 托盘与叠号共存
 
 `proxy-gate.exe tray` 适合不打开叠号时保持代理入口运行；HKCU 自启动也是
-显式开启。叠号会在绑定或解除账号时重启自己托管的 Gate 进程。
+显式开启。叠号启动时若发现托盘实例的 PGCP/1 控制面仍有效，会直接复用它。
 
-同一个配置不能同时由托盘和叠号修改。若叠号检测到端口已由托盘或其他进程占用，
-会提示先退出托盘进程，避免启动重复 Gate 或使用旧 assignment。
+绑定账号、解除绑定和切换代理池会通过控制协议在运行中的 Gate 内原子完成：
+
+- 新账号 listener 在配置提交后立即加入，不需要重启进程。
+- 解绑只关闭目标账号 listener 和该账号的现有连接，其他账号继续工作。
+- 代理池来源变化会让现有 assignment 暂时 fail-closed，健康刷新确认后才恢复。
+- 叠号不会在正常路径通过 CLI 修改正在运行的配置文件。
+
+如控制协议不可用，叠号不会静默退回 CLI 改写配置。只读展示可以回退到状态文件，
+写操作则明确报错，以免出现两个配置写入者。
 
 ## 隔离边界
 
@@ -82,6 +107,10 @@ Gate 按 `healthIntervalSeconds` 热重载 `sidecar.yaml`：
 - 上游不可用时的拒绝直连。
 - 各账号独立 WebView2 数据目录。
 - 代理漂移时关闭已有连接并阻断重开。
+- Windows 托盘和叠号并行运行时，通过带 token/instance 校验的本机控制协议协调写入。
 
 它不证明两个入口拥有不同的公网出口，也不等价于独立虚拟机、独立设备或系统级
-沙箱。Android 不支持 WebView2 的按账号代理参数，因此本轮网络隔离只落在 Windows。
+沙箱。Android 的系统 WebView 不支持 WebView2 的按账号代理参数，因此 Android
+版本没有这套“网络入口 + 账号 + Windows WebView2 数据目录”的联动隔离；它只保留
+Android 自身的独立 WebView profile 会话隔离。需要代理链路与账号绑定同时隔离时，
+当前应使用 Windows 版。

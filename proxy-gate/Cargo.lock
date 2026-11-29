@@ -399,6 +399,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom",
  "maam-proxy-core",
  "serde",
  "serde_json",

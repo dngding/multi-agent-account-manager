@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
@@ -14,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
     MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -31,6 +32,18 @@ struct TrayContext {
 }
 
 static CONTEXT: OnceLock<TrayContext> = OnceLock::new();
+static CONTROL_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_exit() {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    let window = CONTROL_WINDOW.load(Ordering::SeqCst);
+    if window != 0 {
+        unsafe {
+            PostMessageW(window as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
 
 pub fn run(config_path: &Path) -> Result<()> {
     let config_path = config_path
@@ -53,6 +66,9 @@ pub fn run(config_path: &Path) -> Result<()> {
 }
 
 unsafe fn run_message_loop() -> Result<()> {
+    if EXIT_REQUESTED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let class_name = wide_null("ProxyGate.TrayWindow");
     let window_name = wide_null("Proxy Gate");
     let instance = GetModuleHandleW(ptr::null());
@@ -97,6 +113,10 @@ unsafe fn run_message_loop() -> Result<()> {
     if window.is_null() {
         bail!("创建托盘消息窗口失败");
     }
+    CONTROL_WINDOW.store(window as isize, Ordering::SeqCst);
+    if EXIT_REQUESTED.load(Ordering::SeqCst) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+    }
 
     let icon_data = notify_icon_data(window, icon);
     if Shell_NotifyIconW(NIM_ADD, &icon_data) == 0 {
@@ -121,6 +141,7 @@ unsafe fn run_message_loop() -> Result<()> {
     }
 
     remove_tray_icon(window);
+    CONTROL_WINDOW.store(0, Ordering::SeqCst);
     Ok(())
 }
 
@@ -164,6 +185,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
+            CONTROL_WINDOW.store(0, Ordering::SeqCst);
             remove_tray_icon(window);
             PostQuitMessage(0);
             0

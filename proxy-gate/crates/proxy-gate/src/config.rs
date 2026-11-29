@@ -1,11 +1,15 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT_START: u16 = 19100;
 pub const DEFAULT_PORT_END: u16 = 19199;
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,12 +81,7 @@ impl GateConfig {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
-        }
-        let payload = serde_json::to_vec_pretty(self)?;
-        fs::write(path, payload).with_context(|| format!("无法写入配置文件 {}", path.display()))
+        atomic_write_json(path, self)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -165,6 +164,86 @@ impl GateConfig {
     }
 }
 
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
+    }
+    let payload = serde_json::to_vec_pretty(value)?;
+    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("proxy-gate.json");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        timestamp,
+        sequence
+    ));
+
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .with_context(|| format!("无法创建临时配置文件 {}", temp.display()))?;
+        file.write_all(&payload)
+            .with_context(|| format!("无法写入临时配置文件 {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("无法同步临时配置文件 {}", temp.display()))?;
+        replace_file(&temp, path)
+            .with_context(|| format!("无法原子替换配置文件 {}", path.display()))?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let destination = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn default_version() -> u32 {
     1
 }
@@ -195,7 +274,10 @@ fn default_allow_handshake_only() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Assignment, GateConfig};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{atomic_write_json, Assignment, GateConfig};
 
     fn assignment(account: &str, port: u16) -> Assignment {
         Assignment {
@@ -226,5 +308,30 @@ mod tests {
 
         config.assignments = vec![assignment("a", 19100), assignment("b", 19100)];
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn atomically_replaces_json_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("proxy-gate-config-atomic-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("proxy-gate.json");
+        fs::write(&path, br#"{"old":true}"#).unwrap();
+
+        atomic_write_json(&path, &serde_json::json!({"new": true})).unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"new": true}));
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            1,
+            "temporary file must not remain after replacement"
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 }
