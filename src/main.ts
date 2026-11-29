@@ -1271,7 +1271,8 @@ async function callCommand(
     return true;
   } catch (err) {
     if (
-      (cmd === "add_account" && modal.kind === "add") ||
+      ((cmd === "add_account" || cmd === "add_account_with_proxy_gate") &&
+        modal.kind === "add") ||
       (cmd === "rename_account" && modal.kind === "rename") ||
       (cmd === "clear_account_data" && modal.kind === "rename") ||
       (cmd === "import_account_cookies" && modal.kind === "rename") ||
@@ -1298,30 +1299,32 @@ async function callCommand(
 async function loadProxyGateForModal(
   currentModal: AccountModal
 ): Promise<void> {
-  if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+  if (currentModal.gateLoading) return;
   currentModal.gateLoading = true;
   currentModal.gateError = null;
   render();
   try {
     const gate = await invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot");
-    const [probe, manager] = await Promise.all([
-      invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
-      invoke<ManagerSnapshot>("get_manager_state"),
-    ]);
+    const probe = await invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool");
     if (modal !== currentModal) return;
     currentModal.gateSnapshot = gate;
     currentModal.gateProbe = probe;
-    snapshot = manager;
-    const assignment = proxyGateAssignmentFor(
-      gate.assignments,
-      currentModal.account.providerId,
-      currentModal.account.uuid
-    );
+    const assignment =
+      currentModal.kind === "rename"
+        ? proxyGateAssignmentFor(
+            gate.assignments,
+            currentModal.account.providerId,
+            currentModal.account.uuid
+          )
+        : undefined;
     currentModal.gateSelectedEntryId =
       assignment?.entryId ??
       currentModal.gateSelectedEntryId ??
       probe.entries[0]?.entryId ??
       gate.entries[0]?.entryId;
+    if (currentModal.kind === "rename") {
+      snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+    }
     if (probe.error) currentModal.gateError = probe.error;
     if (!probe.available && gate.error) currentModal.gateError = gate.error;
   } catch (err) {
@@ -1808,7 +1811,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="http://127.0.0.1:7890" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving || modal.gateExpanded ? "disabled" : ""} />
               ${!isMobilePlatform(platform) ? `<button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || modal.gateExpanded ? "disabled" : ""}>${proxyTesting ? "测速中..." : "测试连接"}</button>` : ""}
             </div>
-            ${!creating && platform === "windows" ? `
+            ${platform === "windows" ? `
               <div class="proxy-gate-toolbar">
                 <button id="proxy-gate-toggle" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${modal.gateExpanded ? "改用手动代理" : "从 Proxy Gate 选择"}</button>
                 ${gateAssignment ? `<span class="proxy-gate-bound">已绑定 ${escapeHtml(gateAssignment.displayName)} · ${escapeHtml(gateAssignment.endpoint)}</span>` : ""}
@@ -1830,7 +1833,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           )
                           .join("")}
                   </select>
-                  <div class="modal-hint">可用入口自动排在前面；同一状态按延迟排序。绑定后会把固定的本地端点写入该账号。</div>
+                  <div class="modal-hint">${creating ? "可用入口自动排在前面；创建时会先完成绑定和检查，任一步失败都会回滚，不会直连打开。" : "可用入口自动排在前面；同一状态按延迟排序。绑定后会把固定的本地端点写入该账号。"}</div>
                   ${modal.gateError ? `<div class="proxy-test-box err">${escapeHtml(modal.gateError)}</div>` : ""}
                 </div>
               ` : ""}
@@ -1864,7 +1867,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             ${!creating ? `<button id="modal-clear-data-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>${modal.confirmClear ? "确认清空？" : "清空登录缓存"}</button>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>取消</button>
-            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? (creating ? "创建中..." : "保存中...") : (creating ? "创建并打开" : "保存")}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? (creating ? "创建中..." : "保存中...") : (creating ? (modal.gateExpanded ? "绑定并打开" : "创建并打开") : "保存")}</button>
           </div>
         </div>
       </div>
@@ -4860,7 +4863,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", timezoneDraft: "", cookieDraft: "" });
+    const nextModal = {
+      kind: "add",
+      providerId: provider.id,
+      draft: "",
+      proxyDraft: "",
+      timezoneDraft: "",
+      cookieDraft: "",
+      gateExpanded: state.platform === "windows",
+      gateSnapshot: null,
+      gateProbe: null,
+      gateSelectedEntryId: undefined,
+      gateSearch: "",
+      gateLoading: false,
+      gateError: null,
+    } as const;
+    await setModal(nextModal);
+    if (nextModal.gateExpanded) {
+      await loadProxyGateForModal(nextModal);
+    }
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -5207,14 +5228,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#proxy-gate-toggle")?.addEventListener("click", async () => {
     const currentModal = modal;
-    if (currentModal.kind !== "rename" || currentModal.saving) return;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.saving
+    )
+      return;
     currentModal.gateExpanded = !currentModal.gateExpanded;
     currentModal.gateError = null;
     if (currentModal.gateExpanded) {
       render();
       await loadProxyGateForModal(currentModal);
     } else {
-      if (isProxyGateEndpoint(currentModal.account.proxyUrl)) {
+      if (
+        currentModal.kind === "rename" &&
+        isProxyGateEndpoint(currentModal.account.proxyUrl)
+      ) {
         currentModal.proxyDraft = "";
       }
       currentModal.proxyTestResult = null;
@@ -5224,7 +5252,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#proxy-gate-probe")?.addEventListener("click", async () => {
     const currentModal = modal;
-    if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gateLoading
+    )
+      return;
     currentModal.gateLoading = true;
     currentModal.gateError = null;
     render();
@@ -5278,14 +5310,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#modal-proxy-gate-select")?.addEventListener("change", (event) => {
-    if (modal.kind !== "rename") return;
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
     const select = event.currentTarget as HTMLSelectElement;
     modal.gateSelectedEntryId = select.value;
     modal.gateError = null;
   });
 
   document.querySelector("#modal-proxy-gate-search")?.addEventListener("input", (event) => {
-    if (modal.kind !== "rename") return;
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
     const input = event.currentTarget as HTMLInputElement;
     modal.gateSearch = input.value;
     const selected = modal.gateSelectedEntryId;
@@ -5965,13 +5997,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
         if (currentModal.kind === "add") {
-          saved = await callCommand("add_account", {
-            providerId: currentModal.providerId,
-            alias,
-            proxyUrl,
-            timezone,
-            rawCookies: rawCookies || undefined,
-          });
+          if (currentModal.gateExpanded) {
+            const entryId = currentModal.gateSelectedEntryId;
+            if (!entryId) {
+              currentModal.gateError = "请先检测并选择一个 Proxy Gate 入口";
+              render();
+              return;
+            }
+            saved = await callCommand("add_account_with_proxy_gate", {
+              providerId: currentModal.providerId,
+              alias,
+              timezone,
+              rawCookies: rawCookies || undefined,
+              entryId,
+            });
+          } else {
+            saved = await callCommand("add_account", {
+              providerId: currentModal.providerId,
+              alias,
+              proxyUrl,
+              timezone,
+              rawCookies: rawCookies || undefined,
+            });
+          }
         } else if (currentModal.gateExpanded) {
           const entryId = currentModal.gateSelectedEntryId;
           if (!entryId) {

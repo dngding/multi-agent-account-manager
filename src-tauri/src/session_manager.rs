@@ -2,6 +2,7 @@ use crate::group_transport;
 #[cfg(desktop)]
 use crate::group_transport::ResolvedMemberTransport;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
+use crate::proxy_gate_adapter::ProxyGateAdapter;
 use crate::providers::{
   all_provider_infos, classify_top_level_url, resolve_provider, NavigationDecision, ProviderId,
   ProviderInfo, ProviderSpec,
@@ -4895,6 +4896,53 @@ impl SessionManager {
     raw_timezone: Option<&str>,
     raw_cookies: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .add_account_internal(
+        app,
+        raw_provider,
+        raw_alias,
+        raw_proxy_url,
+        raw_timezone,
+        raw_cookies,
+        None,
+      )
+      .await
+  }
+
+  #[cfg(windows)]
+  pub async fn add_account_with_proxy_gate(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    adapter: &ProxyGateAdapter,
+    entry_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .add_account_internal(
+        app,
+        raw_provider,
+        raw_alias,
+        None,
+        raw_timezone,
+        raw_cookies,
+        Some((adapter, entry_id)),
+      )
+      .await
+  }
+
+  async fn add_account_internal(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    proxy_gate: Option<(&ProxyGateAdapter, &str)>,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let trimmed = raw_alias.trim();
     let (alias, auto_alias) = if trimmed.is_empty() {
@@ -4905,7 +4953,7 @@ impl SessionManager {
     let proxy_url = platform::parse_account_proxy(raw_proxy_url.unwrap_or_default())?
       .map(|url| platform::format_account_proxy(&url));
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
-    let proxy_raw = proxy_url.clone().unwrap_or_default();
+    let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
       .map(|s| s.trim())
@@ -4937,6 +4985,12 @@ impl SessionManager {
     };
     let _ = spec_enabled_check;
 
+    let initial_auth = if parsed_cookie_specs.is_some() {
+      AuthState::Unknown
+    } else {
+      AuthState::LoggedOut
+    };
+
     let (created_key, profile_dir) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -4951,20 +5005,45 @@ impl SessionManager {
           break candidate;
         }
       };
+      let key = AccountKey {
+        provider_id: provider_id.clone(),
+        uuid: uuid.clone(),
+      };
+      let dir = locked.app_data_dir.join("profiles").join(&uuid);
+      drop(locked);
 
-      let initial_auth = if parsed_cookie_specs.is_some() {
-        AuthState::Unknown
+      let bound_proxy_url = if let Some((adapter, entry_id)) = proxy_gate {
+        let assignment = match adapter.assign(&provider_id, &uuid, entry_id) {
+          Ok(assignment) => assignment,
+          Err(error) => {
+            let _ = adapter.unassign(&provider_id, &uuid);
+            return Err(format!("Proxy Gate 绑定失败：{error}"));
+          }
+        };
+        if let Err(error) = adapter.preflight(&provider_id, &uuid) {
+          let _ = adapter.unassign(&provider_id, &uuid);
+          return Err(format!("Proxy Gate 检查未通过，已回滚绑定：{error}"));
+        }
+        proxy_raw = assignment.endpoint.clone();
+        Some(assignment.endpoint)
       } else {
-        AuthState::LoggedOut
+        proxy_url
       };
 
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        if let Some((adapter, _)) = proxy_gate {
+          let _ = adapter.unassign(&provider_id, &uuid);
+        }
+        return Err("新增账号期间出现 UUID 归属冲突，已回滚 Proxy Gate 绑定".to_string());
+      }
       locked.store.accounts.push(AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
         alias,
         created_at_ms: now_ms(),
         auto_alias,
-        proxy_url,
+        proxy_url: bound_proxy_url,
         timezone,
         avatar_url: None,
         quota_text: None,
@@ -4976,11 +5055,13 @@ impl SessionManager {
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
+        if let Some((adapter, _)) = proxy_gate {
+          let _ = adapter.unassign(&provider_id, &uuid);
+        }
         return Err(err);
       }
       locked.selected_provider_id = provider_id.clone();
-      let dir = locked.app_data_dir.join("profiles").join(&uuid);
-      (AccountKey { provider_id, uuid }, dir)
+      (key, dir)
     };
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
@@ -4990,13 +5071,13 @@ impl SessionManager {
       let win_cold_summary = match write_res {
         Ok(summary) => summary,
         Err(err) => {
-          let mut locked = self.inner.lock().await;
-          locked.cookie_identity_hints.remove(&created_key);
-          locked
-            .store
-            .accounts
-            .retain(|a| !(a.provider_id == created_key.provider_id && a.uuid == created_key.uuid));
-          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          self
+            .rollback_created_account(
+              app,
+              &created_key,
+              proxy_gate.map(|(adapter, _)| adapter),
+            )
+            .await;
           return Err(err);
         }
       };
@@ -5013,17 +5094,68 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let _ = win_cold_summary;
 
-      let _ = self.switch_account_internal(app, created_key, false).await?;
       let snap = {
+        let open_error = self
+          .switch_account_internal(app, created_key.clone(), false)
+          .await
+          .err();
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
+        locked.notice = Some(if let Some(error) = open_error {
+          if proxy_gate.is_some() {
+            format!("账号已绑定 Proxy Gate，但打开失败；可稍后重试：{error}")
+          } else {
+            format!("账号已创建，但打开失败；可稍后重试：{error}")
+          }
+        } else {
+          "已通过 Cookie 添加一个账号".to_string()
+        });
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
       return Ok(snap);
     }
 
-    self.switch_account_internal(app, created_key, false).await
+    if let Err(error) = self
+      .switch_account_internal(app, created_key.clone(), false)
+      .await
+    {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(if proxy_gate.is_some() {
+        format!("账号已绑定 Proxy Gate，但打开失败；可稍后重试：{error}")
+      } else {
+        format!("账号已创建，但打开失败；可稍后重试：{error}")
+      });
+    }
+    self.get_snapshot().await
+  }
+
+  async fn rollback_created_account(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    proxy_gate_adapter: Option<&ProxyGateAdapter>,
+  ) {
+    if let Some(adapter) = proxy_gate_adapter {
+      let _ = adapter.unassign(&key.provider_id, &key.uuid);
+    }
+    let mut locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .retain(|a| !(a.provider_id == key.provider_id && a.uuid == key.uuid));
+    locked.cookie_identity_hints.remove(key);
+    locked.account_page_errors.remove(key);
+    if !locked.store.pending_cleanup.contains(key) {
+      locked.store.pending_cleanup.push(key.clone());
+    }
+    let _ = save_store_atomic(&locked.store_path, &locked.store);
+    drop(locked);
+
+    if self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+      let mut locked = self.inner.lock().await;
+      locked.store.pending_cleanup.retain(|item| item != key);
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
   }
 
   pub async fn test_account_proxy(

@@ -78,6 +78,55 @@ async fn add_account(
 }
 
 #[tauri::command]
+async fn add_account_with_proxy_gate(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  provider_id: String,
+  alias: String,
+  timezone: Option<String>,
+  raw_cookies: Option<String>,
+  entry_id: String,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以创建并绑定 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  #[cfg(windows)]
+  {
+    mgr
+      .add_account_with_proxy_gate(
+        &app,
+        &provider_id,
+        &alias,
+        timezone.as_deref(),
+        raw_cookies.as_deref(),
+        &adapter,
+        &entry_id,
+      )
+      .await
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (
+      app,
+      mgr,
+      adapter,
+      provider_id,
+      alias,
+      timezone,
+      raw_cookies,
+      entry_id,
+      webview,
+    );
+    Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string())
+  }
+}
+
+#[tauri::command]
 async fn rename_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1078,6 +1127,7 @@ pub fn run() {
       get_manager_state,
       select_provider,
       add_account,
+      add_account_with_proxy_gate,
       rename_account,
       test_account_proxy,
       get_proxy_gate_snapshot,

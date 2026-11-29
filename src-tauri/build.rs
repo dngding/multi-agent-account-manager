@@ -2,6 +2,7 @@ const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
   "select_provider",
   "add_account",
+  "add_account_with_proxy_gate",
   "rename_account",
   "test_account_proxy",
   "get_proxy_gate_snapshot",
