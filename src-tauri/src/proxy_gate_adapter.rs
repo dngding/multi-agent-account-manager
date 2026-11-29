@@ -879,7 +879,7 @@ impl ControlDescriptor {
   }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProxyPoolSource {
   version: u32,
