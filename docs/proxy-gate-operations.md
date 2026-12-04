@@ -1,8 +1,8 @@
 # Proxy Gate 操作手册
 
-本文适用于 `integration/proxy-gate-v0.4.1` 分支的 Windows 桌面版。上游基线为
+本文适用于 `integration/proxy-gate-v0.5.0` 分支的 Windows 桌面版。上游基线为
 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)
-`v0.4.1`（`0898b28`）。Proxy Gate 是可选组件；Android、iOS 和 macOS 不具备等价的
+`v0.5.0`（`567e763`）。Proxy Gate 是可选组件；Android、iOS 和 macOS 不具备等价的
 按账号本地代理入口隔离能力。
 
 ## 1. 能力边界

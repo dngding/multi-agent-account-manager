@@ -1,7 +1,7 @@
 # Proxy Gate 接入说明
 
 当前 Windows 版已适配 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)
-上游 **v0.4.1**，把代理池解析、静态链校验、健康检测和每账号固定端口拆到独立的
+上游 **v0.5.0**，把代理池解析、静态链校验、健康检测和每账号固定端口拆到独立的
 `proxy-gate.exe`。叠号通过稳定的 **PGCP/1** 本机控制协议管理 Gate，并在打开账号前
 执行代理预检。代理池内部变化不会污染主程序，后续跟随上游版本时只需维护少量
 Tauri 命令、前端入口和控制协议适配。

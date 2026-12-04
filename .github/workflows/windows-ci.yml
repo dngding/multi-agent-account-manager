@@ -5,6 +5,7 @@ on:
     branches:
       - codex/windows-account-proxy
       - integration/proxy-gate-v0.4.1
+      - integration/proxy-gate-v0.5.0
   pull_request:
     branches: [main]
   workflow_dispatch:

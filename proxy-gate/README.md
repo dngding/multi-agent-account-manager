@@ -7,7 +7,7 @@ CONNECT endpoint per account.
 
 The account-manager integration targets
 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)
-**v0.4.1** and keeps the proxy runtime independent from the upstream app. The
+**v0.5.0** and keeps the proxy runtime independent from the upstream app. The
 current integration provides:
 
 - Read-only discovery and parsing of the existing local proxy pool.
