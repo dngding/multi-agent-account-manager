@@ -1114,12 +1114,13 @@ impl ProxyGateAdapter {
         Some("在账号代理设置中选择现有代理池文件。"),
       );
     } else if !report.pool_exists {
+      let pool_path_detail = report.pool_path.clone();
       push_diagnostic(
         &mut report,
         "POOL_FILE_MISSING",
         "error",
         "代理池文件不存在",
-        report.pool_path.clone(),
+        pool_path_detail,
         Some("确认机场订阅同步任务仍在写入原路径，或重新选择代理池。"),
       );
     }
@@ -1244,12 +1245,13 @@ impl ProxyGateAdapter {
         );
       }
     } else if report.pool_exists {
+      let pool_path_detail = report.pool_path.clone();
       push_diagnostic(
         &mut report,
         "POOL_INSPECT_FAILED",
         "error",
         "无法读取代理池内容",
-        inspect_error.clone().or_else(|| report.pool_path.clone()),
+        inspect_error.clone().or(pool_path_detail),
         Some("检查 sidecar.yaml 格式，并重新启动 Proxy Gate。"),
       );
     }
