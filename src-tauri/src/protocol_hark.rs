@@ -2,7 +2,9 @@ use crate::protocol_client::{
   build_protocol_http_client, fetch_media_as_data_url, DirectUploadAttachment, ProtocolOutcome,
   ProtocolReply,
 };
-use crate::storage::{DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail};
+use crate::storage::{
+  DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
+};
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -110,7 +112,13 @@ fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
   let mm: i64 = s.get(14..16)?.parse().ok()?;
   let ss: i64 = s
     .get(17..19)
-    .and_then(|v| if v.bytes().all(|b| b.is_ascii_digit()) { v.parse().ok() } else { None })
+    .and_then(|v| {
+      if v.bytes().all(|b| b.is_ascii_digit()) {
+        v.parse().ok()
+      } else {
+        None
+      }
+    })
     .unwrap_or(0);
   if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
     return None;
@@ -181,9 +189,15 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
     });
 
   if let Some(m) = meters {
-    let daily_limit = m.get("dailyLimit").and_then(|v| v.as_f64()).filter(|v| *v > 0.0);
+    let daily_limit = m
+      .get("dailyLimit")
+      .and_then(|v| v.as_f64())
+      .filter(|v| *v > 0.0);
     let daily_used = m.get("dailyUsed").and_then(|v| v.as_f64());
-    let pool_limit = m.get("poolLimit").and_then(|v| v.as_f64()).filter(|v| *v > 0.0);
+    let pool_limit = m
+      .get("poolLimit")
+      .and_then(|v| v.as_f64())
+      .filter(|v| *v > 0.0);
     let pool_used = m.get("poolUsed").and_then(|v| v.as_f64());
     if daily_limit.and(daily_used).is_some() || pool_limit.and(pool_used).is_some() {
       let raw_plan = node
@@ -199,12 +213,12 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
       } else {
         raw_plan
       };
-      let daily_pct = daily_limit.zip(daily_used).map(|(lim, used)| {
-        ((used / lim) * 100.0).round().clamp(0.0, 100.0) as u8
-      });
-      let monthly_pct = pool_limit.zip(pool_used).map(|(lim, used)| {
-        ((used / lim) * 100.0).round().clamp(0.0, 100.0) as u8
-      });
+      let daily_pct = daily_limit
+        .zip(daily_used)
+        .map(|(lim, used)| ((used / lim) * 100.0).round().clamp(0.0, 100.0) as u8);
+      let monthly_pct = pool_limit
+        .zip(pool_used)
+        .map(|(lim, used)| ((used / lim) * 100.0).round().clamp(0.0, 100.0) as u8);
       if let Some(dp) = daily_pct {
         let plan_label = if short_plan.is_empty() {
           "每日上限".to_string()
@@ -270,7 +284,14 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
   );
   let tot = json_f64(
     u,
-    &["total", "limit", "total_credits", "totalCredits", "max", "allowance"],
+    &[
+      "total",
+      "limit",
+      "total_credits",
+      "totalCredits",
+      "max",
+      "allowance",
+    ],
   );
   let used = json_f64(u, &["used", "used_credits", "usedCredits", "consumed"]);
   if rem.is_some() || used.is_some() {
@@ -457,11 +478,7 @@ fn extract_hark_pending_approval_inner(
         "completed" | "cancelled" | "failed" | "resolved" | "approved" | "denied"
       );
 
-      if !terminal
-        && map
-          .get("userInputResolution")
-          .is_none_or(|v| v.is_null())
-      {
+      if !terminal && map.get("userInputResolution").is_none_or(|v| v.is_null()) {
         if let Some(req_obj) = map.get("userInputRequest").and_then(|v| v.as_object()) {
           let request_id = req_obj
             .get("requestId")
@@ -521,7 +538,8 @@ fn extract_hark_pending_approval_inner(
               {
                 options.push(DirectApprovalOption {
                   label: "允许填充".to_string(),
-                  decision: serde_json::json!({ "approved": true, "secretId": first_id }).to_string(),
+                  decision: serde_json::json!({ "approved": true, "secretId": first_id })
+                    .to_string(),
                   destructive: false,
                 });
                 options.push(DirectApprovalOption {
@@ -547,7 +565,11 @@ fn extract_hark_pending_approval_inner(
             return Some(DirectApprovalRequest {
               provider: "hark".to_string(),
               approval_id: request_id,
-              conversation_id: if cid.is_empty() { None } else { Some(cid.to_string()) },
+              conversation_id: if cid.is_empty() {
+                None
+              } else {
+                Some(cid.to_string())
+              },
               dispatch_id,
               display_hint,
               message_revision: None,
@@ -666,9 +688,7 @@ fn apply_hark_frame_val_with_ctx(
                 || kind_low.contains("confirm")
                 || kind_low.contains("consent")
                 || kind_low.contains("authorize"))
-                && !messages
-                  .values()
-                  .any(|m| m.pending_approval.is_some())
+                && !messages.values().any(|m| m.pending_approval.is_some())
               {
                 let id = p
                   .get("id")
@@ -684,7 +704,9 @@ fn apply_hark_frame_val_with_ctx(
                     content: String::new(),
                     is_streaming: false,
                     job_status: "requires_approval".to_string(),
-                    error: Some("Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
+                    error: Some(
+                      "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string(),
+                    ),
                     artifacts: Vec::new(),
                     pending_approval: None,
                   },
@@ -692,15 +714,23 @@ fn apply_hark_frame_val_with_ctx(
               }
               continue;
             }
-            let id = p.get("id").or_else(|| p.get("messageId")).and_then(|v| v.as_str());
+            let id = p
+              .get("id")
+              .or_else(|| p.get("messageId"))
+              .and_then(|v| v.as_str());
             if let Some(m) = p.get("value").or_else(|| p.get("message")) {
               upsert_hark_msg_with_ctx(id, m, cid, ignored_request_ids, messages);
             }
           }
           "message_update" => {
-            let id = p.get("id").or_else(|| p.get("messageId")).and_then(|v| v.as_str()).unwrap_or("");
+            let id = p
+              .get("id")
+              .or_else(|| p.get("messageId"))
+              .and_then(|v| v.as_str())
+              .unwrap_or("");
             let fields = p.get("fields").unwrap_or(p);
-            let extracted_approval = extract_hark_pending_approval(fields, cid, ignored_request_ids);
+            let extracted_approval =
+              extract_hark_pending_approval(fields, cid, ignored_request_ids);
             if let Some(existing) = messages.get_mut(id) {
               if let Some(c) = fields
                 .get("content")
@@ -810,7 +840,11 @@ fn upsert_hark_msg_with_ctx(
   let Some(id) = m.get("id").and_then(|v| v.as_str()).or(fallback_id) else {
     return;
   };
-  let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string();
+  let role = m
+    .get("role")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
   let content = m
     .get("content")
     .or_else(|| m.get("text"))
@@ -818,9 +852,19 @@ fn upsert_hark_msg_with_ctx(
     .and_then(|v| v.as_str())
     .unwrap_or("")
     .to_string();
-  let is_streaming = m.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false);
-  let job_status = m.get("jobStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
-  let error = m.get("error").and_then(|v| v.as_str()).map(ToString::to_string);
+  let is_streaming = m
+    .get("isStreaming")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let job_status = m
+    .get("jobStatus")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  let error = m
+    .get("error")
+    .and_then(|v| v.as_str())
+    .map(ToString::to_string);
   let artifacts = m
     .get("artifacts")
     .and_then(|v| v.as_array())
@@ -996,10 +1040,7 @@ async fn upload_hark_attachments(
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .ok_or_else(|| "Hark 预签名缺少 s3_key".to_string())?;
-    let path = pj
-      .get("path")
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
+    let path = pj.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let put_ct = pj
       .get("content_type")
       .and_then(|v| v.as_str())
@@ -1014,11 +1055,16 @@ async fn upload_hark_attachments(
       .await
       .map_err(|e| format!("Hark S3 文件直传失败: {e}"))?;
     if !put_resp.status().is_success() {
-      return Err(format!("Hark S3 上传返回 HTTP {}", put_resp.status().as_u16()));
+      return Err(format!(
+        "Hark S3 上传返回 HTTP {}",
+        put_resp.status().as_u16()
+      ));
     }
 
     let fin_resp = client
-      .post(format!("{HARK_API_BASE}/files/{cid}/{attachment_id}/finalize"))
+      .post(format!(
+        "{HARK_API_BASE}/files/{cid}/{attachment_id}/finalize"
+      ))
       .headers(hark_headers(cookie_header))
       .json(&serde_json::json!({
         "s3_key": s3_key,
@@ -1028,7 +1074,10 @@ async fn upload_hark_attachments(
       .await
       .map_err(|e| format!("Hark 上传确认失败: {e}"))?;
     if !fin_resp.status().is_success() {
-      return Err(format!("Hark 上传确认返回 HTTP {}", fin_resp.status().as_u16()));
+      return Err(format!(
+        "Hark 上传确认返回 HTTP {}",
+        fin_resp.status().as_u16()
+      ));
     }
     let fj = fin_resp.json::<Value>().await.unwrap_or(Value::Null);
     out.push(serde_json::json!({
@@ -1192,7 +1241,9 @@ pub async fn send_and_poll_reply(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let tz = timezone.filter(|s| !s.trim().is_empty()).unwrap_or("Asia/Shanghai");
+  let tz = timezone
+    .filter(|s| !s.trim().is_empty())
+    .unwrap_or("Asia/Shanghai");
 
   let bound_cid = bound_thread_url.and_then(parse_hark_cid_from_thread_url);
   let mut cid = if let Some(ref c) = bound_cid {
@@ -1397,11 +1448,7 @@ pub async fn resolve_approval_and_resume(
             } else if fr.is_object() {
               apply_hark_frame_val_with_ctx(fr, cid, &ignored_ids, &mut messages);
             }
-            if let Ok(val) = fr
-              .as_str()
-              .map(serde_json::from_str::<Value>)
-              .transpose()
-            {
+            if let Ok(val) = fr.as_str().map(serde_json::from_str::<Value>).transpose() {
               let v = val.as_ref().unwrap_or(fr);
               let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
               if kind == "snapshot" {
@@ -1497,7 +1544,13 @@ pub async fn resolve_approval_and_resume(
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
   if !resp.status().is_success() {
-    let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+    let snip: String = resp
+      .text()
+      .await
+      .unwrap_or_default()
+      .chars()
+      .take(160)
+      .collect();
     return ProtocolOutcome::FallbackWebView(if snip.is_empty() {
       format!("Hark 审批提交返回 HTTP {status}")
     } else {
@@ -1625,9 +1678,7 @@ fn evaluate_hark_poll_state_inner(
 
   for m in &new_assistant {
     if let Some(ref req) = m.pending_approval {
-      let partial = best_payload
-        .map(|b| b.content.clone())
-        .unwrap_or_default();
+      let partial = best_payload.map(|b| b.content.clone()).unwrap_or_default();
       return Some(HarkPollDecision::NeedsApproval(partial, req.clone()));
     }
     let low = m.job_status.to_ascii_lowercase();
@@ -1645,15 +1696,15 @@ fn evaluate_hark_poll_state_inner(
       if defer_old_status.0 && defer_old_status.1.is_some_and(|pt| pt.contains_key(&m.id)) {
         continue;
       }
-      return Some(HarkPollDecision::Error(
-        m.error
-          .clone()
-          .unwrap_or_else(|| "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string()),
-      ));
+      return Some(HarkPollDecision::Error(m.error.clone().unwrap_or_else(
+        || "Hark 当前操作需要授权或交互确认，请切回「网页端」处理".to_string(),
+      )));
     }
     if matches!(low.as_str(), "failed" | "error" | "cancelled") || m.error.is_some() {
       return Some(HarkPollDecision::Error(
-        m.error.clone().unwrap_or_else(|| format!("Hark 任务状态异常: {}", m.job_status)),
+        m.error
+          .clone()
+          .unwrap_or_else(|| format!("Hark 任务状态异常: {}", m.job_status)),
       ));
     }
   }
@@ -1678,7 +1729,10 @@ fn evaluate_hark_poll_state_inner(
       for m in &new_assistant {
         all_artifacts.extend(m.artifacts.iter().cloned());
       }
-      return Some(HarkPollDecision::Complete(best.content.clone(), all_artifacts));
+      return Some(HarkPollDecision::Complete(
+        best.content.clone(),
+        all_artifacts,
+      ));
     }
   } else if any_active {
     *idle_deadline = (Instant::now() + Duration::from_secs(60)).min(hard_deadline);
@@ -1743,7 +1797,9 @@ pub fn build_hark_expo_proxy_url(auth_url: &str, region: Option<&str>) -> Result
 }
 
 #[cfg(any(mobile, test))]
-pub fn parse_hark_callback_url(callback_url: &str) -> Option<crate::platform::HarkOAuthCallbackPayload> {
+pub fn parse_hark_callback_url(
+  callback_url: &str,
+) -> Option<crate::platform::HarkOAuthCallbackPayload> {
   let parsed = url::Url::parse(callback_url.trim()).ok()?;
   if !parsed.scheme().eq_ignore_ascii_case("hark-desktop") {
     return None;
@@ -1818,7 +1874,10 @@ pub async fn start_hark_desktop_oauth(
   if !status.is_success() {
     if status.as_u16() == 429 {
       let wait_hint = match retry_after_secs {
-        Some(s) if s >= 60 => format!("，约需等待 {} 分钟，或更换该账号代理节点后重试", (s + 59) / 60),
+        Some(s) if s >= 60 => format!(
+          "，约需等待 {} 分钟，或更换该账号代理节点后重试",
+          (s + 59) / 60
+        ),
         Some(s) => format!("，约需等待 {s} 秒，或更换该账号代理节点后重试"),
         None => "，请稍后或更换该账号代理节点后重试".to_string(),
       };
@@ -1826,7 +1885,11 @@ pub async fn start_hark_desktop_oauth(
     }
     let msg = serde_json::from_str::<Value>(&text)
       .ok()
-      .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
+      .and_then(|v| {
+        v.get("message")
+          .and_then(|m| m.as_str())
+          .map(ToString::to_string)
+      })
       .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     return Err(format!("Hark OAuth 启动失败: {msg}"));
   }
@@ -2009,7 +2072,11 @@ pub async fn redeem_hark_desktop_code(
   if !status.is_success() {
     let msg = body_json
       .as_ref()
-      .and_then(|v| v.get("message").or_else(|| v.get("code")).and_then(|m| m.as_str()))
+      .and_then(|v| {
+        v.get("message")
+          .or_else(|| v.get("code"))
+          .and_then(|m| m.as_str())
+      })
       .map(ToString::to_string)
       .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     return Err(format!("Hark 授权兑换被拒绝: {msg}"));
@@ -2073,7 +2140,10 @@ mod tests {
       parse_hark_cid_from_thread_url("https://app.hark.com/?cid=xyz-789"),
       Some("xyz-789".to_string())
     );
-    assert_eq!(parse_hark_cid_from_thread_url("https://app.hark.com/"), None);
+    assert_eq!(
+      parse_hark_cid_from_thread_url("https://app.hark.com/"),
+      None
+    );
 
     let mut split_msgs = HashMap::new();
     split_msgs.insert(
@@ -2158,9 +2228,16 @@ mod tests {
     assert_eq!(cb_parsed.host_str(), Some("sign-in"));
     let pairs: HashMap<_, _> = cb_parsed.query_pairs().into_owned().collect();
     assert_eq!(pairs.get("nonce"), Some(&pkce.nonce));
-    assert_eq!(pairs.get("loopback_port").map(String::as_str), Some("54321"));
+    assert_eq!(
+      pairs.get("loopback_port").map(String::as_str),
+      Some("54321")
+    );
 
-    let proxy = build_hark_expo_proxy_url("https://accounts.google.com/o/oauth2/v2/auth?a=1", Some("us")).unwrap();
+    let proxy = build_hark_expo_proxy_url(
+      "https://accounts.google.com/o/oauth2/v2/auth?a=1",
+      Some("us"),
+    )
+    .unwrap();
     assert!(proxy.starts_with("https://app.hark.com/api/auth/expo-authorization-proxy?"));
     assert!(proxy.contains("hark_region=us"));
 

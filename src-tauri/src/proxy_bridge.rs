@@ -67,13 +67,22 @@ impl PoolRouteState {
   ) {
     let pool_changed = self.pool_id != pool_id;
     self.pool_id = pool_id.to_string();
-    let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
+    let prev_pinned_url = self
+      .proxies
+      .get(self.pinned_index)
+      .map(|u| u.as_str().to_string());
     let (new_pinned, next_manual) = match preferred_index {
       Some(Some(idx)) if idx < new_proxies.len() => (idx, true),
-      Some(Some(_)) => (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false),
+      Some(Some(_)) => (
+        hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()),
+        false,
+      ),
       Some(None) => {
         if self.manual_pinned || pool_changed {
-          (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false)
+          (
+            hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()),
+            false,
+          )
         } else {
           let kept = prev_pinned_url
             .and_then(|prev| new_proxies.iter().position(|u| u.as_str() == prev))
@@ -304,8 +313,8 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
     return Ok(existing.clone());
   }
 
-  let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
-    .map_err(|e| format!("启动本地代理转发失败: {e}"))?;
+  let std_listener =
+    std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("启动本地代理转发失败: {e}"))?;
   std_listener
     .set_nonblocking(true)
     .map_err(|e| format!("配置本地代理监听失败: {e}"))?;
@@ -360,7 +369,10 @@ fn build_basic_auth_header(upstream: &url::Url) -> Option<String> {
     return None;
   }
   let user = decode_url_component(upstream.username());
-  let pass = upstream.password().map(decode_url_component).unwrap_or_default();
+  let pass = upstream
+    .password()
+    .map(decode_url_component)
+    .unwrap_or_default();
   let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
   Some(format!("Basic {token}"))
 }
@@ -389,7 +401,9 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Vec<u8>
 fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
   let trimmed = authority.trim();
   if let Some(rest) = trimmed.strip_prefix('[') {
-    let (host, after) = rest.split_once(']').ok_or_else(|| "IPv6 目标格式无效".to_string())?;
+    let (host, after) = rest
+      .split_once(']')
+      .ok_or_else(|| "IPv6 目标格式无效".to_string())?;
     let port = if let Some(p) = after.strip_prefix(':') {
       p.parse::<u16>().map_err(|_| "目标端口无效".to_string())?
     } else if after.is_empty() {
@@ -400,15 +414,21 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     return Ok((host.to_string(), port));
   }
   if let Some((host, port_str)) = trimmed.rsplit_once(':') {
-    let port = port_str.parse::<u16>().map_err(|_| "目标端口无效".to_string())?;
+    let port = port_str
+      .parse::<u16>()
+      .map_err(|_| "目标端口无效".to_string())?;
     return Ok((host.to_string(), port));
   }
   Ok((trimmed.to_string(), default_port))
 }
 
 async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> {
-  let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?;
-  let port = upstream.port_or_known_default().ok_or_else(|| "代理缺少端口".to_string())?;
+  let host = upstream
+    .host_str()
+    .ok_or_else(|| "代理缺少主机".to_string())?;
+  let port = upstream
+    .port_or_known_default()
+    .ok_or_else(|| "代理缺少端口".to_string())?;
   let addr = format!("{}:{}", host.trim_matches(['[', ']']), port);
   let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
     .await
@@ -453,7 +473,10 @@ async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
         return Err("SOCKS5 代理需要认证，请提供用户名和密码".to_string());
       }
       let user = decode_url_component(upstream.username());
-      let pass = upstream.password().map(decode_url_component).unwrap_or_default();
+      let pass = upstream
+        .password()
+        .map(decode_url_component)
+        .unwrap_or_default();
       let ubytes = user.as_bytes();
       let pbytes = pass.as_bytes();
       if ubytes.len() > 255 || pbytes.len() > 255 {
@@ -523,17 +546,29 @@ async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
   match reply_head[3] {
     0x01 => {
       let mut skip = [0u8; 6];
-      stream.read_exact(&mut skip).await.map_err(|e| e.to_string())?;
+      stream
+        .read_exact(&mut skip)
+        .await
+        .map_err(|e| e.to_string())?;
     }
     0x03 => {
       let mut len_buf = [0u8; 1];
-      stream.read_exact(&mut len_buf).await.map_err(|e| e.to_string())?;
+      stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| e.to_string())?;
       let mut skip = vec![0u8; len_buf[0] as usize + 2];
-      stream.read_exact(&mut skip).await.map_err(|e| e.to_string())?;
+      stream
+        .read_exact(&mut skip)
+        .await
+        .map_err(|e| e.to_string())?;
     }
     0x04 => {
       let mut skip = [0u8; 18];
-      stream.read_exact(&mut skip).await.map_err(|e| e.to_string())?;
+      stream
+        .read_exact(&mut skip)
+        .await
+        .map_err(|e| e.to_string())?;
     }
     _ => return Err("SOCKS5 返回未知地址类型".to_string()),
   }
@@ -551,7 +586,9 @@ async fn connect_upstream_for_request(
     let (target_host, target_port) = split_host_port(target, 443)?;
     let mut remote = connect_upstream_tcp(upstream).await?;
     if upstream.scheme() == "http" {
-      let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+      let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+      );
       if let Some(auth) = build_basic_auth_header(upstream) {
         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
       }
@@ -581,7 +618,8 @@ async fn connect_upstream_for_request(
     }
   }
 
-  let parsed_target = url::Url::parse(target).map_err(|_| "不支持的明文代理请求目标".to_string())?;
+  let parsed_target =
+    url::Url::parse(target).map_err(|_| "不支持的明文代理请求目标".to_string())?;
   let target_host = parsed_target
     .host_str()
     .ok_or_else(|| "明文请求缺少目标主机".to_string())?
@@ -597,7 +635,10 @@ async fn connect_upstream_for_request(
       if line.is_empty() {
         break;
       }
-      if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
+      if line
+        .to_ascii_lowercase()
+        .starts_with("proxy-authorization:")
+      {
         continue;
       }
       rebuilt.push_str(line);
@@ -607,7 +648,10 @@ async fn connect_upstream_for_request(
       rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
     rebuilt.push_str("\r\n");
-    remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
+    remote
+      .write_all(rebuilt.as_bytes())
+      .await
+      .map_err(|e| e.to_string())?;
   } else {
     socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
     let path_and_query = match parsed_target.query() {
@@ -626,7 +670,10 @@ async fn connect_upstream_for_request(
       rebuilt.push_str("\r\n");
     }
     rebuilt.push_str("\r\n");
-    remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
+    remote
+      .write_all(rebuilt.as_bytes())
+      .await
+      .map_err(|e| e.to_string())?;
   }
 
   Ok((remote, false, Vec::new()))
@@ -646,10 +693,16 @@ async fn finish_tunnel(
       .map_err(|e| format!("响应本地 CONNECT 失败: {e}"))?;
   }
   if !extra_upstream.is_empty() {
-    remote.write_all(extra_upstream).await.map_err(|e| e.to_string())?;
+    remote
+      .write_all(extra_upstream)
+      .await
+      .map_err(|e| e.to_string())?;
   }
   if !extra_downstream.is_empty() {
-    client.write_all(&extra_downstream).await.map_err(|e| e.to_string())?;
+    client
+      .write_all(&extra_downstream)
+      .await
+      .map_err(|e| e.to_string())?;
   }
   let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
   Ok(())
@@ -658,8 +711,12 @@ async fn finish_tunnel(
 async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   let (buf, head_end) = read_http_head(&mut client).await?;
-  let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
-  let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
+  let head_str =
+    std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
+  let request_line = head_str
+    .split("\r\n")
+    .next()
+    .ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();
   let method = parts.next().ok_or_else(|| "缺少 HTTP 方法".to_string())?;
   let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
@@ -679,11 +736,18 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
   }
 }
 
-async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteState>>) -> Result<(), String> {
+async fn handle_pool_client(
+  mut client: TcpStream,
+  state: Arc<RwLock<PoolRouteState>>,
+) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   let (buf, head_end) = read_http_head(&mut client).await?;
-  let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
-  let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
+  let head_str =
+    std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
+  let request_line = head_str
+    .split("\r\n")
+    .next()
+    .ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
   let mut parts = request_line.split_whitespace();
   let method = parts.next().ok_or_else(|| "缺少 HTTP 方法".to_string())?;
   let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
@@ -697,7 +761,9 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 
   if candidates.is_empty() {
     let _ = client
-      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: all-upstreams-unavailable\r\n\r\n")
+      .write_all(
+        b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: all-upstreams-unavailable\r\n\r\n",
+      )
       .await;
     return Err("代理池内所有节点均不可用，已拦截直连".to_string());
   }
@@ -753,7 +819,10 @@ mod tests {
         let mut p = vec![0u8; plen[0] as usize];
         sock.read_exact(&mut p).await.unwrap();
         let ok = u == expected_user.as_bytes() && p == expected_pass.as_bytes();
-        sock.write_all(&[0x01, if ok { 0x00 } else { 0x01 }]).await.unwrap();
+        sock
+          .write_all(&[0x01, if ok { 0x00 } else { 0x01 }])
+          .await
+          .unwrap();
         if !ok {
           return;
         }
@@ -775,7 +844,10 @@ mod tests {
         }
         _ => panic!("unexpected atyp"),
       }
-      sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.unwrap();
+      sock
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+        .await
+        .unwrap();
       let mut payload = [0u8; 4];
       sock.read_exact(&mut payload).await.unwrap();
       assert_eq!(&payload, b"PING");
@@ -788,19 +860,19 @@ mod tests {
   async fn socks5_bridge_supports_no_auth_and_user_pass_auth() {
     for (auth, url_prefix) in [
       (None, "socks5://".to_string()),
-      (Some(("alice", "s3cr@t")), "socks5://alice:s3cr%40t@".to_string()),
+      (
+        Some(("alice", "s3cr@t")),
+        "socks5://alice:s3cr%40t@".to_string(),
+      ),
     ] {
       let mock_addr = spawn_mock_socks5(auth).await;
       let upstream = url::Url::parse(&format!("{url_prefix}{mock_addr}")).unwrap();
       let local_proxy = resolve_local_http_proxy(&upstream).unwrap();
       assert_eq!(local_proxy.scheme(), "http");
 
-      let mut stream = TcpStream::connect(format!(
-        "127.0.0.1:{}",
-        local_proxy.port().unwrap()
-      ))
-      .await
-      .unwrap();
+      let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_proxy.port().unwrap()))
+        .await
+        .unwrap();
       stream
         .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
         .await
@@ -848,27 +920,40 @@ mod tests {
     assert_eq!(&pong, b"PONG");
 
     sync_pool_routes("pool-1", &[dead_url]);
-    let mut blocked_stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
-      .await
-      .unwrap();
+    let mut blocked_stream =
+      TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+        .await
+        .unwrap();
     blocked_stream
       .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
       .await
       .unwrap();
     let (fail_resp, fail_end) = read_http_head(&mut blocked_stream).await.unwrap();
-    assert!(std::str::from_utf8(&fail_resp[..fail_end]).unwrap().contains("502"));
+    assert!(std::str::from_utf8(&fail_resp[..fail_end])
+      .unwrap()
+      .contains("502"));
   }
 
   #[tokio::test]
   async fn pool_router_respects_preferred_index_pinning() {
     let url_a = url::Url::parse("socks5://127.0.0.1:19001").unwrap();
     let url_b = url::Url::parse("socks5://127.0.0.1:19002").unwrap();
-    let mut st = PoolRouteState::new("acc-pin", "pool-pin", vec![url_a.clone(), url_b.clone()], Some(1));
+    let mut st = PoolRouteState::new(
+      "acc-pin",
+      "pool-pin",
+      vec![url_a.clone(), url_b.clone()],
+      Some(1),
+    );
     assert_eq!(st.pinned_index, 1);
     assert!(st.manual_pinned);
     assert_eq!(st.candidate_indices().first().copied(), Some(1));
 
-    st.update_proxies(Some("acc-pin"), "pool-pin", vec![url_a, url_b], Some(Some(0)));
+    st.update_proxies(
+      Some("acc-pin"),
+      "pool-pin",
+      vec![url_a, url_b],
+      Some(Some(0)),
+    );
     assert_eq!(st.pinned_index, 0);
     assert!(st.manual_pinned);
   }

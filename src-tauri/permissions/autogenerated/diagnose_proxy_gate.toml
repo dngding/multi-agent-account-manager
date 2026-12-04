@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-diagnose-proxy-gate"
+description = "Enables the diagnose_proxy_gate command without any pre-configured scope."
+commands.allow = ["diagnose_proxy_gate"]
+
+[[permission]]
+identifier = "deny-diagnose-proxy-gate"
+description = "Denies the diagnose_proxy_gate command without any pre-configured scope."
+commands.deny = ["diagnose_proxy_gate"]

@@ -1,4 +1,4 @@
-use crate::storage::{now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord};
+use crate::storage::{normalize_uuid, now_ms, AccountKey, ExternalAgentKind, ExternalAgentRecord};
 use url::Url;
 use uuid::Uuid;
 
@@ -437,30 +437,28 @@ where
   let (kill_tx, kill_rx) = std::sync::mpsc::channel::<()>();
   let tx_done = tx.clone();
   drop(tx);
-  std::thread::spawn(move || {
-    loop {
-      match child.try_wait() {
-        Ok(Some(status)) => {
-          let _ = tx_done.send(CliStreamEvent::Finished(Ok(status.code())));
+  std::thread::spawn(move || loop {
+    match child.try_wait() {
+      Ok(Some(status)) => {
+        let _ = tx_done.send(CliStreamEvent::Finished(Ok(status.code())));
+        return;
+      }
+      Ok(None) => {
+        if kill_rx.try_recv().is_ok() {
+          let _ = child.kill();
+          let _ = child.wait();
+          let _ = tx_done.send(CliStreamEvent::Finished(Err(
+            "本地 CLI 执行超时（120 秒）".to_string(),
+          )));
           return;
         }
-        Ok(None) => {
-          if kill_rx.try_recv().is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = tx_done.send(CliStreamEvent::Finished(Err(
-              "本地 CLI 执行超时（120 秒）".to_string(),
-            )));
-            return;
-          }
-          std::thread::sleep(Duration::from_millis(80));
-        }
-        Err(err) => {
-          let _ = tx_done.send(CliStreamEvent::Finished(Err(format!(
-            "等待 CLI 进程退出失败: {err}"
-          ))));
-          return;
-        }
+        std::thread::sleep(Duration::from_millis(80));
+      }
+      Err(err) => {
+        let _ = tx_done.send(CliStreamEvent::Finished(Err(format!(
+          "等待 CLI 进程退出失败: {err}"
+        ))));
+        return;
       }
     }
   });

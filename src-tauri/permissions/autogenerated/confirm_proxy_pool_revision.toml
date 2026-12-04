@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-confirm-proxy-pool-revision"
+description = "Enables the confirm_proxy_pool_revision command without any pre-configured scope."
+commands.allow = ["confirm_proxy_pool_revision"]
+
+[[permission]]
+identifier = "deny-confirm-proxy-pool-revision"
+description = "Denies the confirm_proxy_pool_revision command without any pre-configured scope."
+commands.deny = ["confirm_proxy_pool_revision"]

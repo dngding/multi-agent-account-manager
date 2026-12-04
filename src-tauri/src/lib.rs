@@ -7,6 +7,8 @@ mod protocol_muse;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
+mod proxy_gate_adapter;
+mod safe_updater;
 mod session_manager;
 mod singbox_sidecar;
 mod site_adapters;
@@ -15,25 +17,101 @@ mod sync_bundle;
 mod updater;
 
 use platform::ProxyTestResult;
+use proxy_gate_adapter::{
+  ProxyGateAccountRef, ProxyGateAdapter, ProxyGateDiagnostics, ProxyGateProbeSnapshot,
+  ProxyGateReassignPrecondition, ProxyGateSetupSnapshot, ProxyGateSnapshot, ProxyGateStatus,
+  ProxyPoolRevisionDiff,
+};
+use safe_updater::{SafeUpdater, UpdateBackupInfo};
 use session_manager::{
   ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use storage::{
   AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode,
   SubscriptionNode,
 };
-use sync_bundle::{
-  ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
-};
-#[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use sync_bundle::{ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult};
 use tauri::{AppHandle, Manager, State};
 use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
 
 #[cfg(desktop)]
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn normalized_loopback_http_endpoint(raw: &str) -> Option<String> {
+  let parsed = url::Url::parse(raw.trim()).ok()?;
+  if parsed.scheme() != "http"
+    || !matches!(parsed.host_str(), Some("127.0.0.1" | "::1"))
+    || !matches!(parsed.path(), "" | "/")
+    || parsed.query().is_some()
+    || parsed.fragment().is_some()
+  {
+    return None;
+  }
+  let host = parsed.host_str()?;
+  let port = parsed.port()?;
+  if host.contains(':') {
+    Some(format!("http://[{host}]:{port}"))
+  } else {
+    Some(format!("http://{host}:{port}"))
+  }
+}
+
+fn is_proxy_gate_endpoint(raw: Option<&str>) -> bool {
+  let Some(raw) = raw else {
+    return false;
+  };
+  normalized_loopback_http_endpoint(raw)
+    .and_then(|endpoint| endpoint.rsplit_once(':'))
+    .and_then(|(_, port)| port.parse::<u16>().ok())
+    .is_some_and(|port| (19100..=19199).contains(&port))
+}
+
+fn proxy_gate_assignment_matches(
+  snapshot: &ProxyGateSnapshot,
+  provider_id: &str,
+  uuid: &str,
+  entry_id: &str,
+  fingerprint: &str,
+  port: u16,
+  endpoint: &str,
+) -> bool {
+  snapshot.assignments.iter().any(|assignment| {
+    assignment.provider_id == provider_id
+      && assignment.uuid == uuid
+      && assignment.entry_id == entry_id
+      && assignment.fingerprint == fingerprint
+      && assignment.port == port
+      && assignment.endpoint.trim_end_matches('/') == endpoint.trim_end_matches('/')
+      && assignment.binding_valid
+  })
+}
+
+fn proxy_gate_assignment_fields_match(
+  snapshot: &ProxyGateSnapshot,
+  provider_id: &str,
+  uuid: &str,
+  entry_id: &str,
+  fingerprint: &str,
+  port: u16,
+  endpoint: &str,
+) -> bool {
+  snapshot.assignments.iter().any(|assignment| {
+    assignment.provider_id == provider_id
+      && assignment.uuid == uuid
+      && assignment.entry_id == entry_id
+      && assignment.fingerprint == fingerprint
+      && assignment.port == port
+      && assignment.endpoint.trim_end_matches('/') == endpoint.trim_end_matches('/')
+  })
+}
+
+fn is_proxy_gate_pool_conflict(account: &storage::AccountRecord) -> bool {
+  is_proxy_gate_endpoint(account.proxy_url.as_deref()) && account.proxy_pool_id.is_some()
+}
 
 #[tauri::command]
 async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSnapshot, String> {
@@ -73,6 +151,55 @@ async fn add_account(
       proxy_pool_node_id.as_deref(),
     )
     .await
+}
+
+#[tauri::command]
+async fn add_account_with_proxy_gate(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  provider_id: String,
+  alias: String,
+  timezone: Option<String>,
+  raw_cookies: Option<String>,
+  entry_id: String,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以创建并绑定 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  #[cfg(windows)]
+  {
+    mgr
+      .add_account_with_proxy_gate(
+        &app,
+        &provider_id,
+        &alias,
+        timezone.as_deref(),
+        raw_cookies.as_deref(),
+        &adapter,
+        &entry_id,
+      )
+      .await
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (
+      app,
+      mgr,
+      adapter,
+      provider_id,
+      alias,
+      timezone,
+      raw_cookies,
+      entry_id,
+      webview,
+    );
+    Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string())
+  }
 }
 
 #[tauri::command]
@@ -156,7 +283,9 @@ async fn import_cue_token_or_cookies(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以导入 Cue 凭据".to_string());
   }
-  mgr.import_cue_token_or_cookies(&app, &uuid, &raw_input).await
+  mgr
+    .import_cue_token_or_cookies(&app, &uuid, &raw_input)
+    .await
 }
 
 #[tauri::command]
@@ -241,7 +370,9 @@ async fn login_xiaodou_sms_code(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以登录小豆账号".to_string());
   }
-  mgr.login_xiaodou_sms_code(&app, &uuid, &mobile, &code).await
+  mgr
+    .login_xiaodou_sms_code(&app, &uuid, &mobile, &code)
+    .await
 }
 
 #[tauri::command]
@@ -515,9 +646,30 @@ async fn reveal_downloaded_file(
 async fn switch_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
   provider_id: String,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  let account = mgr
+    .get_snapshot()
+    .await
+    .accounts
+    .into_iter()
+    .find(|item| item.provider_id.as_str() == provider_id && item.uuid == uuid);
+  if account.as_ref().is_some_and(is_proxy_gate_pool_conflict) {
+    return Err(
+      "账号同时配置了订阅代理池和 Proxy Gate；已阻止打开。请先解除其中一种代理模式。".to_string(),
+    );
+  }
+  if account
+    .as_ref()
+    .is_some_and(|item| is_proxy_gate_endpoint(item.proxy_url.as_deref()))
+  {
+    #[cfg(windows)]
+    adapter.preflight(&provider_id, &uuid)?;
+    #[cfg(not(windows))]
+    let _ = adapter;
+  }
   mgr.switch_account(&app, &provider_id, &uuid).await
 }
 
@@ -715,6 +867,518 @@ async fn check_accounts_proxy_health(
 }
 
 #[tauri::command]
+async fn get_proxy_gate_snapshot(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取 Proxy Gate 状态".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  Ok(adapter.snapshot())
+}
+
+#[tauri::command]
+async fn get_proxy_gate_setup(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSetupSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取 Proxy Gate 配置向导".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 配置向导目前仅支持 Windows 桌面版".to_string());
+  }
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.setup_snapshot())
+    .await
+    .map_err(|error| format!("Proxy Gate 配置发现任务中断: {error}"))
+}
+
+#[tauri::command]
+async fn probe_proxy_gate_setup(
+  adapter: State<'_, ProxyGateAdapter>,
+  exe_path: String,
+  pool_path: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateProbeSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测 Proxy Gate 配置".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 检测目前仅支持 Windows 桌面版".to_string());
+  }
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.probe_setup(&exe_path, &pool_path))
+    .await
+    .map_err(|error| format!("Proxy Gate 配置检测任务中断: {error}"))
+}
+
+#[tauri::command]
+async fn apply_proxy_gate_setup(
+  adapter: State<'_, ProxyGateAdapter>,
+  exe_path: String,
+  pool_path: String,
+  keep_running: bool,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSetupSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以应用 Proxy Gate 配置".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 配置向导目前仅支持 Windows 桌面版".to_string());
+  }
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.apply_setup(&exe_path, &pool_path, keep_running))
+    .await
+    .map_err(|error| format!("Proxy Gate 配置应用任务中断: {error}"))?
+}
+
+#[tauri::command]
+async fn diagnose_proxy_gate(
+  adapter: State<'_, ProxyGateAdapter>,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateDiagnostics, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以诊断 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  let accounts = mgr
+    .get_snapshot()
+    .await
+    .accounts
+    .into_iter()
+    .map(|account| ProxyGateAccountRef {
+      account_id: format!("{}:{}", account.provider_id.as_str(), account.uuid),
+      proxy_url: account.proxy_url,
+    })
+    .collect::<Vec<_>>();
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.diagnose(&accounts))
+    .await
+    .map_err(|error| format!("诊断任务中断: {error}"))
+}
+
+#[tauri::command]
+async fn get_proxy_pool_diff(
+  adapter: State<'_, ProxyGateAdapter>,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ProxyPoolRevisionDiff, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取代理池周更摘要".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("代理池周更摘要目前仅支持 Windows 桌面版".to_string());
+  }
+  let accounts = mgr
+    .get_snapshot()
+    .await
+    .accounts
+    .into_iter()
+    .map(|account| ProxyGateAccountRef {
+      account_id: format!("{}:{}", account.provider_id.as_str(), account.uuid),
+      proxy_url: account.proxy_url,
+    })
+    .collect::<Vec<_>>();
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.proxy_pool_diff(&accounts))
+    .await
+    .map_err(|error| format!("代理池周更检查任务中断: {error}"))
+}
+
+#[tauri::command]
+async fn confirm_proxy_pool_revision(
+  adapter: State<'_, ProxyGateAdapter>,
+  mgr: State<'_, Arc<SessionManager>>,
+  revision: String,
+  webview: tauri::Webview,
+) -> Result<ProxyPoolRevisionDiff, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以确认代理池 revision".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("代理池周更确认目前仅支持 Windows 桌面版".to_string());
+  }
+  let accounts = mgr
+    .get_snapshot()
+    .await
+    .accounts
+    .into_iter()
+    .map(|account| ProxyGateAccountRef {
+      account_id: format!("{}:{}", account.provider_id.as_str(), account.uuid),
+      proxy_url: account.proxy_url,
+    })
+    .collect::<Vec<_>>();
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.confirm_proxy_pool_revision(&revision, &accounts))
+    .await
+    .map_err(|error| format!("代理池 revision 确认任务中断: {error}"))?
+}
+
+#[tauri::command]
+async fn get_proxy_gate_status(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<Option<ProxyGateStatus>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取 Proxy Gate 状态".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  adapter.status()
+}
+
+#[tauri::command]
+async fn probe_proxy_gate_pool(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateProbeSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测 Proxy Gate 代理池".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  Ok(adapter.probe_pool())
+}
+
+#[tauri::command]
+async fn start_proxy_gate(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  adapter.start()?;
+  Ok(adapter.snapshot())
+}
+
+#[tauri::command]
+async fn stop_proxy_gate(
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  adapter.stop()?;
+  Ok(adapter.snapshot())
+}
+
+#[tauri::command]
+async fn set_proxy_gate_pool_source(
+  adapter: State<'_, ProxyGateAdapter>,
+  source_path: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改 Proxy Gate 代理池来源".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  adapter.set_pool_source(&source_path)?;
+  Ok(adapter.snapshot())
+}
+
+#[tauri::command]
+async fn assign_proxy_gate_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  provider_id: String,
+  uuid: String,
+  account_alias: String,
+  timezone: Option<String>,
+  entry_id: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以绑定 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  #[cfg(windows)]
+  {
+    if adapter
+      .snapshot()
+      .assignments
+      .iter()
+      .any(|assignment| assignment.provider_id == provider_id && assignment.uuid == uuid)
+    {
+      return Err(
+        "PROXY_GATE_BINDING_EXISTS: 账号已有 Gate 绑定，请刷新后使用条件原子重绑".to_string(),
+      );
+    }
+    let assignment = adapter.assign(&provider_id, &uuid, &entry_id)?;
+    if let Err(error) = adapter.start() {
+      let _ = adapter.unassign(&provider_id, &uuid);
+      return Err(format!("Proxy Gate 启动失败，已回滚绑定：{error}"));
+    }
+    if let Err(error) = mgr
+      .update_account_settings(
+        &app,
+        &provider_id,
+        &uuid,
+        &account_alias,
+        Some(&assignment.endpoint),
+        timezone.as_deref(),
+        None,
+        None,
+      )
+      .await
+    {
+      let _ = adapter.unassign(&provider_id, &uuid);
+      return Err(format!("账号代理保存失败，已回滚 Proxy Gate 绑定：{error}"));
+    }
+    Ok(adapter.snapshot())
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (
+      app,
+      mgr,
+      adapter,
+      provider_id,
+      uuid,
+      account_alias,
+      timezone,
+      entry_id,
+      webview,
+    );
+    Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string())
+  }
+}
+
+#[tauri::command]
+async fn rebind_proxy_gate_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  provider_id: String,
+  uuid: String,
+  account_alias: String,
+  timezone: Option<String>,
+  entry_id: String,
+  expected_pool_source_path: String,
+  expected_pool_revision: String,
+  expected_entry_id: String,
+  expected_fingerprint: String,
+  expected_port: u16,
+  expected_endpoint: String,
+  expected_target_fingerprint: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以重绑 Proxy Gate".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  #[cfg(windows)]
+  {
+    if entry_id.trim().is_empty()
+      || expected_pool_source_path.trim().is_empty()
+      || expected_pool_revision.trim().is_empty()
+      || expected_entry_id.trim().is_empty()
+      || expected_fingerprint.trim().is_empty()
+      || expected_target_fingerprint.trim().is_empty()
+      || expected_port == 0
+    {
+      return Err("PROXY_GATE_REBIND_PRECONDITION_MISSING: 重绑前置条件不完整".to_string());
+    }
+    let current = mgr.get_snapshot().await;
+    let account = current
+      .accounts
+      .iter()
+      .find(|account| account.provider_id.as_str() == provider_id && account.uuid == uuid)
+      .cloned()
+      .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
+    let normalized_expected_endpoint = normalized_loopback_http_endpoint(&expected_endpoint)
+      .ok_or_else(|| "预期 Gate 本地端点格式无效".to_string())?;
+    if account
+      .proxy_url
+      .as_deref()
+      .and_then(normalized_loopback_http_endpoint)
+      .as_deref()
+      != Some(normalized_expected_endpoint.as_str())
+    {
+      return Err(
+        "PROXY_GATE_ACCOUNT_ENDPOINT_CHANGED: 账号当前代理端点已变化，请刷新后重试".to_string(),
+      );
+    }
+    adapter.require_assignment_precondition_capability()?;
+    mgr
+      .update_account_settings(
+        &app,
+        &provider_id,
+        &uuid,
+        &account_alias,
+        Some(&normalized_expected_endpoint),
+        timezone.as_deref(),
+        None,
+        None,
+      )
+      .await?;
+    let precondition = ProxyGateReassignPrecondition {
+      pool_source_path: expected_pool_source_path,
+      pool_revision: expected_pool_revision,
+      entry_id: expected_entry_id,
+      fingerprint: expected_fingerprint,
+      port: expected_port,
+    };
+    match adapter.reassign(&provider_id, &uuid, &entry_id, &precondition) {
+      Ok(assignment) => {
+        let snapshot = adapter.snapshot();
+        if assignment.entry_id == entry_id
+          && assignment.fingerprint == expected_target_fingerprint
+          && assignment.port == expected_port
+          && assignment.endpoint.trim_end_matches('/')
+            == normalized_expected_endpoint.trim_end_matches('/')
+          && proxy_gate_assignment_matches(
+            &snapshot,
+            &provider_id,
+            &uuid,
+            &assignment.entry_id,
+            &assignment.fingerprint,
+            expected_port,
+            &normalized_expected_endpoint,
+          )
+        {
+          Ok(snapshot)
+        } else {
+          Err(
+                        "PROXY_GATE_REBIND_RECONCILE_PENDING: Gate 已返回绑定结果，但快照尚未反映新绑定；请重新诊断"
+                            .to_string(),
+                    )
+        }
+      }
+      Err(error) => {
+        let snapshot = adapter.snapshot();
+        if proxy_gate_assignment_matches(
+          &snapshot,
+          &provider_id,
+          &uuid,
+          entry_id.trim(),
+          &expected_target_fingerprint,
+          expected_port,
+          &normalized_expected_endpoint,
+        ) {
+          return Ok(snapshot);
+        }
+        let old_binding_unchanged = proxy_gate_assignment_fields_match(
+          &snapshot,
+          &provider_id,
+          &uuid,
+          &precondition.entry_id,
+          &precondition.fingerprint,
+          precondition.port,
+          &normalized_expected_endpoint,
+        );
+        if old_binding_unchanged {
+          let rollback_result = mgr
+            .update_account_settings(
+              &app,
+              &provider_id,
+              &uuid,
+              &account.alias,
+              Some(&normalized_expected_endpoint),
+              Some(account.timezone.as_deref().unwrap_or("")),
+              None,
+              None,
+            )
+            .await;
+          if let Err(rollback_error) = rollback_result {
+            return Err(format!("{error}；账号备注/时区回滚失败：{rollback_error}"));
+          }
+          Err(error)
+        } else {
+          Err(format!(
+                        "{error}；PROXY_GATE_REBIND_RECONCILE_UNKNOWN: Gate 快照既不是旧绑定也不是完整目标绑定，已停止自动处理；请重新诊断"
+                    ))
+        }
+      }
+    }
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (
+      app,
+      mgr,
+      adapter,
+      provider_id,
+      uuid,
+      account_alias,
+      timezone,
+      entry_id,
+      expected_pool_source_path,
+      expected_pool_revision,
+      expected_entry_id,
+      expected_fingerprint,
+      expected_port,
+      expected_endpoint,
+      expected_target_fingerprint,
+      webview,
+    );
+    Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string())
+  }
+}
+
+#[tauri::command]
+async fn unassign_proxy_gate_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  provider_id: String,
+  uuid: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以解除 Proxy Gate 绑定".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  #[cfg(windows)]
+  {
+    adapter.unassign(&provider_id, &uuid)?;
+    mgr
+      .update_account_settings(
+        &app,
+        &provider_id,
+        &uuid,
+        "",
+        Some(""),
+        None,
+        Some(""),
+        None,
+      )
+      .await?;
+    Ok(adapter.snapshot())
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (app, mgr, adapter, provider_id, uuid);
+    Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string())
+  }
+}
+
+#[tauri::command]
 async fn reload_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -787,7 +1451,9 @@ async fn test_reply_notification(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测试通知".to_string());
   }
-  mgr.test_reply_notification(&app, enable_popup, enable_sound).await
+  mgr
+    .test_reply_notification(&app, enable_popup, enable_sound)
+    .await
 }
 
 #[tauri::command]
@@ -962,7 +1628,12 @@ async fn import_sync_bundle(
     return Err("仅账号管理页可以导入同步备份".to_string());
   }
   mgr
-    .import_sync_bundle(&app, bundle_json, passphrase, include_proxy.unwrap_or(false))
+    .import_sync_bundle(
+      &app,
+      bundle_json,
+      passphrase,
+      include_proxy.unwrap_or(false),
+    )
     .await
 }
 
@@ -1250,7 +1921,9 @@ async fn start_group_new_topic(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以开启新话题".to_string());
   }
-  mgr.start_group_new_topic(group_id, keep_shared_context).await
+  mgr
+    .start_group_new_topic(group_id, keep_shared_context)
+    .await
 }
 
 #[tauri::command]
@@ -1302,7 +1975,9 @@ async fn upsert_external_agent(
     return Err("仅账号管理页可以管理 API / CLI 成员".to_string());
   }
   mgr
-    .upsert_external_agent(id, kind, name, base_url, api_key, model, command, args, workdir)
+    .upsert_external_agent(
+      id, kind, name, base_url, api_key, model, command, args, workdir,
+    )
     .await
 }
 
@@ -1395,6 +2070,106 @@ async fn download_and_install_update(
 }
 
 #[tauri::command]
+async fn list_update_backups(
+  updater: State<'_, SafeUpdater>,
+  webview: tauri::Webview,
+) -> Result<Vec<UpdateBackupInfo>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取更新备份".to_string());
+  }
+  if !cfg!(target_os = "windows") {
+    return Err("更新备份与恢复目前仅支持 Windows 桌面版".to_string());
+  }
+  let updater = updater.inner().clone();
+  tokio::task::spawn_blocking(move || updater.list_backups())
+    .await
+    .map_err(|error| format!("读取更新备份任务中断: {error}"))?
+}
+
+#[tauri::command]
+async fn verify_update_backup(
+  updater: State<'_, SafeUpdater>,
+  webview: tauri::Webview,
+  backup_id: String,
+) -> Result<UpdateBackupInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以校验更新备份".to_string());
+  }
+  if !cfg!(target_os = "windows") {
+    return Err("更新备份与恢复目前仅支持 Windows 桌面版".to_string());
+  }
+  let updater = updater.inner().clone();
+  tokio::task::spawn_blocking(move || updater.verify_backup(&backup_id))
+    .await
+    .map_err(|error| format!("校验更新备份任务中断: {error}"))?
+}
+
+#[tauri::command]
+async fn schedule_update_restore(
+  app: AppHandle,
+  updater: State<'_, SafeUpdater>,
+  adapter: State<'_, ProxyGateAdapter>,
+  webview: tauri::Webview,
+  backup_id: String,
+) -> Result<UpdateBackupInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以安排更新恢复".to_string());
+  }
+  if !cfg!(target_os = "windows") {
+    return Err("更新备份与恢复目前仅支持 Windows 桌面版".to_string());
+  }
+  let updater = updater.inner().clone();
+  let updater_for_plan = updater.clone();
+  let backup_id_for_verify = backup_id.clone();
+  let verified = tokio::task::spawn_blocking(move || updater.verify_backup(&backup_id_for_verify))
+    .await
+    .map_err(|error| format!("校验更新备份任务中断: {error}"))??;
+
+  let adapter = adapter.inner().clone();
+  let gate_was_running = adapter.is_running();
+  let adapter_for_stop = adapter.clone();
+  tokio::task::spawn_blocking(move || adapter_for_stop.stop())
+    .await
+    .map_err(|error| format!("停止 Proxy Gate 任务中断: {error}"))??;
+
+  let plan_result = match tokio::task::spawn_blocking(move || {
+    updater_for_plan.schedule_restore(&backup_id, gate_was_running)
+  })
+  .await
+  {
+    Ok(result) => result,
+    Err(error) => Err(format!("写入恢复计划任务中断: {error}")),
+  };
+  if let Err(error) = plan_result {
+    let restart_result = if gate_was_running {
+      let adapter_for_restart = adapter.clone();
+      match tokio::task::spawn_blocking(move || adapter_for_restart.start()).await {
+        Ok(result) => result,
+        Err(join_error) => Err(format!("重新启动 Proxy Gate 任务中断: {join_error}")),
+      }
+    } else {
+      Ok(())
+    };
+    return match restart_result {
+      Ok(()) if gate_was_running => {
+        Err(format!("写入恢复计划失败，已重新启动 Proxy Gate：{error}"))
+      }
+      Ok(()) => Err(format!("写入恢复计划失败，Proxy Gate 保持停止：{error}")),
+      Err(restart_error) => Err(format!(
+        "写入恢复计划失败，Proxy Gate 也未能重新启动：{error}；{restart_error}"
+      )),
+    };
+  }
+
+  let app_for_exit = app.clone();
+  tauri::async_runtime::spawn(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    app_for_exit.exit(0);
+  });
+  Ok(verified)
+}
+
+#[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
@@ -1420,7 +2195,9 @@ async fn window_control(
     };
     match action.as_str() {
       "start_dragging" => {
-        win.start_dragging().map_err(|e| format!("窗口拖拽失败: {e}"))?;
+        win
+          .start_dragging()
+          .map_err(|e| format!("窗口拖拽失败: {e}"))?;
       }
       "minimize" => {
         win.minimize().map_err(|e| format!("最小化失败: {e}"))?;
@@ -1502,9 +2279,8 @@ fn try_forward_cue_callback_from_cli() -> bool {
     .append_pair("url", &raw_url)
     .finish();
   if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-    let req = format!(
-      "GET /cue-callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+      format!("GET /cue-callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     let _ = stream.write_all(req.as_bytes());
     let _ = stream.flush();
   }
@@ -1512,14 +2288,14 @@ fn try_forward_cue_callback_from_cli() -> bool {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
 pub fn run() {
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
   }
 
-  let builder = tauri::Builder::default()
-    .plugin(tauri_plugin_notification::init());
+  let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
 
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
@@ -1529,7 +2305,66 @@ pub fn run() {
 
   builder
     .setup(|app| {
-      let app_data_dir = app.path().app_data_dir()?;
+      let app_data_dir = if let Some(override_dir) = std::env::var_os("DIEHAO_DATA_DIR") {
+        let path = std::path::PathBuf::from(override_dir);
+        if !path.is_absolute() {
+          return Err(
+            std::io::Error::new(
+              std::io::ErrorKind::InvalidInput,
+              "DIEHAO_DATA_DIR 必须是绝对路径",
+            )
+            .into(),
+          );
+        }
+        std::fs::create_dir_all(&path)?;
+        path
+      } else {
+        app.path().app_data_dir()?
+      };
+      let proxy_gate_adapter = ProxyGateAdapter::new(app_data_dir.clone());
+      proxy_gate_adapter
+        .recover_pending_setup()
+        .map_err(|error| {
+          std::io::Error::other(format!(
+            "启动前恢复 Proxy Gate 安装事务失败，已阻断启动: {error}"
+          ))
+        })?;
+      let has_pending_update_restore =
+        safe_updater::has_pending_restore(&app_data_dir).map_err(|error| {
+          std::io::Error::other(format!("检查待恢复更新计划失败，已阻断启动: {error}"))
+        })?;
+      if has_pending_update_restore && proxy_gate_adapter.is_running() {
+        proxy_gate_adapter.stop().map_err(|error| {
+          std::io::Error::other(format!(
+            "更新恢复前无法停止 Proxy Gate，已阻断启动: {error}"
+          ))
+        })?;
+      }
+      let restored_update =
+        safe_updater::apply_pending_restore(&app_data_dir).map_err(|error| {
+          std::io::Error::other(format!("启动前恢复更新备份失败，已阻断启动: {error}"))
+        })?;
+      app.manage(SafeUpdater::new(app_data_dir.clone()));
+      if restored_update
+        .as_ref()
+        .is_some_and(|outcome| outcome.gate_was_running)
+      {
+        proxy_gate_adapter.start().map_err(|error| {
+          std::io::Error::other(format!(
+            "更新恢复已完成，但无法恢复更新前的 Proxy Gate 运行状态: {error}"
+          ))
+        })?;
+      }
+      if let Some(outcome) = restored_update.as_ref() {
+        safe_updater::complete_pending_restore(&app_data_dir, &outcome.backup_id).map_err(
+          |error| {
+            std::io::Error::other(format!(
+              "更新恢复与 Gate 状态已处理，但未能清理恢复计划: {error}"
+            ))
+          },
+        )?;
+      }
+      app.manage(proxy_gate_adapter);
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
@@ -1538,7 +2373,8 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let toggle_item =
+          MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
         let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
@@ -1583,14 +2419,16 @@ pub fn run() {
         let main_window_builder = main_window_builder.decorations(false);
         let main_window = main_window_builder.build()?;
 
-        let manager_builder =
-          tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
-            .disable_drag_drop_handler()
-            .on_navigation(|url| {
-              url.scheme() == "tauri"
-                || url.domain() == Some("tauri.localhost")
-                || (cfg!(dev) && url.host_str() == Some("localhost"))
-            });
+        let manager_builder = tauri::webview::WebviewBuilder::new(
+          "manager",
+          tauri::WebviewUrl::App("index.html".into()),
+        )
+        .disable_drag_drop_handler()
+        .on_navigation(|url| {
+          url.scheme() == "tauri"
+            || url.domain() == Some("tauri.localhost")
+            || (cfg!(dev) && url.host_str() == Some("localhost"))
+        });
 
         let _manager_wv = main_window.add_child(
           manager_builder,
@@ -1692,6 +2530,7 @@ pub fn run() {
       get_manager_state,
       select_provider,
       add_account,
+      add_account_with_proxy_gate,
       rename_account,
       test_account_proxy,
       fetch_subscription_nodes,
@@ -1699,6 +2538,21 @@ pub fn run() {
       delete_proxy_pool,
       test_proxy_pool,
       check_accounts_proxy_health,
+      get_proxy_gate_snapshot,
+      get_proxy_gate_setup,
+      probe_proxy_gate_setup,
+      apply_proxy_gate_setup,
+      diagnose_proxy_gate,
+      get_proxy_pool_diff,
+      confirm_proxy_pool_revision,
+      get_proxy_gate_status,
+      probe_proxy_gate_pool,
+      start_proxy_gate,
+      stop_proxy_gate,
+      set_proxy_gate_pool_source,
+      assign_proxy_gate_account,
+      rebind_proxy_gate_account,
+      unassign_proxy_gate_account,
       copy_account_cookie,
       import_account_cookies,
       start_cue_browser_login,
@@ -1769,6 +2623,9 @@ pub fn run() {
       reset_site_adapter_overrides,
       check_for_updates,
       download_and_install_update,
+      list_update_backups,
+      verify_update_backup,
+      schedule_update_restore,
       get_community_qr,
       window_control,
       open_external_url,
@@ -1804,4 +2661,123 @@ pub fn run() {
       #[cfg(not(target_os = "macos"))]
       let _ = app_handle;
     });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::proxy_gate_adapter::ProxyGateAssignment;
+  use super::*;
+
+  fn assignment(
+    entry_id: &str,
+    fingerprint: &str,
+    port: u16,
+    binding_valid: bool,
+  ) -> ProxyGateAssignment {
+    ProxyGateAssignment {
+      account_id: "muse:account".to_string(),
+      provider_id: "muse".to_string(),
+      uuid: "account".to_string(),
+      account_alias: Some("Account".to_string()),
+      entry_id: entry_id.to_string(),
+      display_name: "Entry".to_string(),
+      fingerprint: fingerprint.to_string(),
+      port,
+      endpoint: format!("http://127.0.0.1:{port}"),
+      binding_valid,
+      allowed: Some(binding_valid),
+      health: binding_valid.then(|| "available".to_string()),
+      latency_ms: None,
+      error: None,
+    }
+  }
+
+  fn snapshot(assignments: Vec<ProxyGateAssignment>) -> ProxyGateSnapshot {
+    ProxyGateSnapshot {
+      available: true,
+      running: true,
+      error: None,
+      exe_path: "proxy-gate.exe".to_string(),
+      config_path: "proxy-gate.json".to_string(),
+      pool_path: Some("sidecar.yaml".to_string()),
+      entries: Vec::new(),
+      assignments,
+      status: None,
+    }
+  }
+
+  #[test]
+  fn loopback_endpoint_normalization_handles_ipv4_ipv6_and_rejects_remote_hosts() {
+    assert_eq!(
+      normalized_loopback_http_endpoint("http://127.0.0.1:19100/").as_deref(),
+      Some("http://127.0.0.1:19100")
+    );
+    assert_eq!(
+      normalized_loopback_http_endpoint("http://[::1]:19100").as_deref(),
+      Some("http://[::1]:19100")
+    );
+    assert_eq!(
+      normalized_loopback_http_endpoint("https://127.0.0.1:19100"),
+      None
+    );
+    assert_eq!(
+      normalized_loopback_http_endpoint("http://localhost:19100"),
+      None
+    );
+  }
+
+  #[test]
+  fn reconciliation_distinguishes_old_valid_target_and_unknown_binding() {
+    let old = assignment("entry-a", "old-fingerprint", 19100, false);
+    let old_snapshot = snapshot(vec![old]);
+    assert!(proxy_gate_assignment_fields_match(
+      &old_snapshot,
+      "muse",
+      "account",
+      "entry-a",
+      "old-fingerprint",
+      19100,
+      "http://127.0.0.1:19100"
+    ));
+    assert!(!proxy_gate_assignment_matches(
+      &old_snapshot,
+      "muse",
+      "account",
+      "entry-a",
+      "new-fingerprint",
+      19100,
+      "http://127.0.0.1:19100"
+    ));
+
+    let target = assignment("entry-a", "new-fingerprint", 19100, true);
+    let target_snapshot = snapshot(vec![target]);
+    assert!(proxy_gate_assignment_matches(
+      &target_snapshot,
+      "muse",
+      "account",
+      "entry-a",
+      "new-fingerprint",
+      19100,
+      "http://127.0.0.1:19100"
+    ));
+    assert!(!proxy_gate_assignment_matches(
+      &target_snapshot,
+      "muse",
+      "account",
+      "entry-a",
+      "new-fingerprint",
+      19101,
+      "http://127.0.0.1:19101"
+    ));
+
+    assert!(!proxy_gate_assignment_fields_match(
+      &target_snapshot,
+      "muse",
+      "account",
+      "different-entry",
+      "new-fingerprint",
+      19100,
+      "http://127.0.0.1:19100"
+    ));
+  }
 }

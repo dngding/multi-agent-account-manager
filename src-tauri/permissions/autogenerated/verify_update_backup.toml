@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-update-backup"
+description = "Enables the verify_update_backup command without any pre-configured scope."
+commands.allow = ["verify_update_backup"]
+
+[[permission]]
+identifier = "deny-verify-update-backup"
+description = "Denies the verify_update_backup command without any pre-configured scope."
+commands.deny = ["verify_update_backup"]
