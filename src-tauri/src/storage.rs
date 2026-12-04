@@ -580,13 +580,16 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
       title: "中英专业翻译".to_string(),
-      content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+      content:
+        "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n"
+          .to_string(),
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
       shortcut: "code".to_string(),
       title: "代码审查与优化".to_string(),
-      content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+      content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n"
+        .to_string(),
     },
     PromptTemplate {
       id: "builtin-polish".to_string(),
@@ -686,7 +689,9 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn normalize_uuid(raw: &str) -> Option<String> {
-  Uuid::parse_str(raw.trim()).ok().map(|u| u.hyphenated().to_string())
+  Uuid::parse_str(raw.trim())
+    .ok()
+    .map(|u| u.hyphenated().to_string())
 }
 
 pub fn detect_conflicts(accounts: &[AccountRecord]) -> Vec<ConflictItem> {
@@ -762,7 +767,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         dirty = true;
         continue;
       };
-      let raw_id = cp_obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+      let raw_id = cp_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
       let Some(pid) = ProviderId::parse(raw_id).filter(|p| p.is_custom()) else {
         dirty = true;
         continue;
@@ -787,7 +796,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         dirty = true;
         continue;
       };
-      if parsed_url.scheme() != "https" || parsed_url.host_str().is_none_or(|h| h.trim().is_empty()) {
+      if parsed_url.scheme() != "https" || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
+      {
         valid_custom_ids.remove(pid.as_str());
         dirty = true;
         continue;
@@ -846,7 +856,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .ok_or_else(|| "账号缺少 UUID".to_string())?;
       let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "账号 UUID 非法".to_string())?;
-      let provider_id = match item_obj.get("providerId").or_else(|| item_obj.get("provider_id")) {
+      let provider_id = match item_obj
+        .get("providerId")
+        .or_else(|| item_obj.get("provider_id"))
+      {
         Some(v) => {
           let s = v.as_str().ok_or_else(|| "providerId 非法".to_string())?;
           match ProviderId::parse(s) {
@@ -1506,7 +1519,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .get("pendingApproval")
             .or_else(|| msg_obj.get("pending_approval"))
             .and_then(|v| serde_json::from_value::<DirectApprovalRequest>(v.clone()).ok());
-          let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
+          let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none()
+          {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
             GroupReplyStatus::Error
@@ -1766,14 +1780,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       ) {
         dirty = true;
         if msg.content.trim().is_empty() {
-          msg.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+          msg
+            .error
+            .get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
           msg.status = GroupReplyStatus::Error;
         } else {
           msg.status = GroupReplyStatus::Done;
         }
       } else if msg.status == GroupReplyStatus::WaitingApproval && msg.pending_approval.is_none() {
         dirty = true;
-        msg.error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+        msg
+          .error
+          .get_or_insert_with(|| "上次授权请求状态不完整".to_string());
         msg.status = GroupReplyStatus::Error;
       }
     }
@@ -1790,7 +1808,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         ) {
           dirty = true;
           if msg.content.trim().is_empty() {
-            msg.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+            msg
+              .error
+              .get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
             msg.status = GroupReplyStatus::Error;
           } else {
             msg.status = GroupReplyStatus::Done;
@@ -1839,10 +1859,7 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
   }
   let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?;
-  let tmp_name = format!(
-    ".accounts.json.tmp.{}",
-    Uuid::new_v4().simple()
-  );
+  let tmp_name = format!(".accounts.json.tmp.{}", Uuid::new_v4().simple());
   let tmp_path = path.with_file_name(tmp_name);
 
   {
@@ -1970,8 +1987,14 @@ mod tests {
 
     let (store, _) = migrate_from_value(raw).expect("migrate should tolerate malformed proxyUrl");
     assert_eq!(store.accounts.len(), 4);
-    assert_eq!(store.accounts[0].proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
-    assert_eq!(store.accounts[1].proxy_url.as_deref(), Some("http://127.0.0.1:8888"));
+    assert_eq!(
+      store.accounts[0].proxy_url.as_deref(),
+      Some("http://127.0.0.1:7890")
+    );
+    assert_eq!(
+      store.accounts[1].proxy_url.as_deref(),
+      Some("http://127.0.0.1:8888")
+    );
     assert_eq!(store.accounts[2].proxy_url, None);
     assert_eq!(store.accounts[3].proxy_url, None);
     assert!(store.settings.minimize_to_tray);
@@ -2016,12 +2039,16 @@ mod tests {
       ]
     });
 
-    let (store, dirty) = migrate_from_value(raw).expect("custom provider store should migrate cleanly");
+    let (store, dirty) =
+      migrate_from_value(raw).expect("custom provider store should migrate cleanly");
     assert!(dirty);
     assert_eq!(store.custom_providers.len(), 1);
     assert_eq!(store.custom_providers[0].id, "custom-abcd1234");
     assert_eq!(
-      store.last_committed.as_ref().map(|k| k.provider_id.as_str()),
+      store
+        .last_committed
+        .as_ref()
+        .map(|k| k.provider_id.as_str()),
       Some("custom-abcd1234")
     );
     assert_eq!(store.accounts.len(), 2);
@@ -2087,7 +2114,10 @@ mod tests {
       }
     });
     let (store, _) = migrate_from_value(raw).expect("migrate topics/templates/webdav");
-    assert_eq!(store.cue_direct_chats[0].active_topic_id.as_deref(), Some("t-cur"));
+    assert_eq!(
+      store.cue_direct_chats[0].active_topic_id.as_deref(),
+      Some("t-cur")
+    );
     assert_eq!(store.cue_direct_chats[0].archived_topics.len(), 1);
     assert_eq!(store.prompt_templates.len(), 1);
     assert_eq!(store.prompt_templates[0].shortcut, "tldr");
@@ -2131,7 +2161,10 @@ mod tests {
 
     let (store, _) = migrate_from_value(raw).expect("migrate cookie expiry should succeed");
     assert_eq!(store.accounts.len(), 3);
-    assert_eq!(store.accounts[0].cookie_expires_at_ms, Some(1_800_000_000_000));
+    assert_eq!(
+      store.accounts[0].cookie_expires_at_ms,
+      Some(1_800_000_000_000)
+    );
     assert!(!store.accounts[0].cookie_session_only);
     assert_eq!(store.accounts[1].cookie_expires_at_ms, None);
     assert!(store.accounts[1].cookie_session_only);
@@ -2312,7 +2345,10 @@ mod tests {
     assert_eq!(g.workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(g.max_relay_hops, 3);
     assert_eq!(g.thread_bindings.len(), 1);
-    assert_eq!(g.thread_bindings[0].thread_url, "https://muse.ai/c/thread-123");
+    assert_eq!(
+      g.thread_bindings[0].thread_url,
+      "https://muse.ai/c/thread-123"
+    );
     assert_eq!(g.messages[0].stage_label.as_deref(), Some("交叉评审"));
     assert_eq!(g.messages[0].hop_depth, 1);
 
@@ -2320,7 +2356,10 @@ mod tests {
     let (roundtrip, dirty2) = migrate_from_value(reserialized).expect("roundtrip migrate");
     assert!(!dirty2);
     assert_eq!(roundtrip.external_agents, store.external_agents);
-    assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
+    assert_eq!(
+      roundtrip.group_chats[0].workflow_mode,
+      GroupWorkflowMode::Review
+    );
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
     assert!(!roundtrip.settings.auto_approve);
 
@@ -2329,7 +2368,8 @@ mod tests {
       "accounts": [],
       "settings": { "minimizeToTray": false, "autoApprove": true }
     });
-    let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
+    let (migrated_auto, _) =
+      migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
     assert!(migrated_auto.settings.auto_approve);
   }
@@ -2422,7 +2462,8 @@ mod tests {
         "notifyOnlyWhenBackground": true
       }
     });
-    let (migrated_custom, _) = migrate_from_value(custom).expect("migrate custom notification settings");
+    let (migrated_custom, _) =
+      migrate_from_value(custom).expect("migrate custom notification settings");
     assert!(!migrated_custom.settings.reply_notification_enabled);
     assert_eq!(migrated_custom.settings.ui_zoom_percent, 85);
     assert!(!migrated_custom.settings.reply_sound_enabled);

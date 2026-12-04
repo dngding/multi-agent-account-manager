@@ -10,8 +10,7 @@ const LATEST_MANIFEST_URL: &str =
   "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+const RELEASES_PAGE_URL: &str = "https://github.com/ldjx7/multi-agent-account-manager/releases";
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -143,7 +142,10 @@ fn parse_version(raw: &str) -> ParsedVersion {
     .split('.')
     .map(|seg| seg.trim().parse::<u64>().unwrap_or(0))
     .collect();
-  ParsedVersion { nums, is_prerelease }
+  ParsedVersion {
+    nums,
+    is_prerelease,
+  }
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -173,7 +175,9 @@ fn validate_download_url(raw: &str) -> Result<Url, String> {
   if parsed.scheme() != "https" {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
-  let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
+  let host = parsed
+    .host_str()
+    .ok_or_else(|| "更新地址缺少主机名".to_string())?;
   if !is_allowed_github_host(host) {
     return Err(format!("不支持的更新源主机: {host}"));
   }
@@ -206,9 +210,10 @@ fn sanitize_filename(raw: Option<&str>, fallback: &str) -> String {
 }
 
 fn default_filename_for_platform(version: &str, url: &str) -> String {
-  let from_url = Url::parse(url)
-    .ok()
-    .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)));
+  let from_url = Url::parse(url).ok().and_then(|u| {
+    u.path_segments()
+      .and_then(|mut s| s.next_back().map(str::to_string))
+  });
   if let Some(name) = from_url {
     if !name.trim().is_empty() {
       return sanitize_filename(Some(&name), "update.bin");
@@ -330,8 +335,13 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
 
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
+  if let Ok((200..=299, body)) = fetch_text_with_status(
+    app,
+    LATEST_MANIFEST_URL,
+    &user_agent,
+    Some("application/json"),
+  )
+  .await
   {
     if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
       let latest_version = clean_version(&manifest.version).to_string();
@@ -468,7 +478,14 @@ async fn download_to_updates_cache(
   let part_path = updates_dir.join(format!("{filename}.part"));
   let _ = std::fs::remove_file(&part_path);
 
-  emit_progress(app, "downloading", 0, None, Some(0), "正在连接下载服务器...");
+  emit_progress(
+    app,
+    "downloading",
+    0,
+    None,
+    Some(0),
+    "正在连接下载服务器...",
+  );
 
   let client = build_http_client(user_agent, 600)?;
   let mut resp = client
@@ -492,14 +509,10 @@ async fn download_to_updates_cache(
   let mut last_emit = std::time::Instant::now();
   let mut last_percent: Option<u8> = None;
 
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("读取下载数据失败: {e}")
-    })?
-  {
+  while let Some(chunk) = resp.chunk().await.map_err(|e| {
+    let _ = std::fs::remove_file(&part_path);
+    format!("读取下载数据失败: {e}")
+  })? {
     file.write_all(&chunk).map_err(|e| {
       let _ = std::fs::remove_file(&part_path);
       format!("写入临时更新文件失败: {e}")
@@ -508,10 +521,19 @@ async fn download_to_updates_cache(
     downloaded = downloaded.saturating_add(chunk.len() as u64);
 
     let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-    if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
+    if last_emit.elapsed() >= std::time::Duration::from_millis(150)
+      || (pct.is_some() && pct != last_percent)
+    {
       last_emit = std::time::Instant::now();
       last_percent = pct;
-      emit_progress(app, "downloading", downloaded, total, pct, "正在下载更新包...");
+      emit_progress(
+        app,
+        "downloading",
+        downloaded,
+        total,
+        pct,
+        "正在下载更新包...",
+      );
     }
   }
 
@@ -660,8 +682,7 @@ async fn install_macos_update(
     if extract_dir_for_task.exists() {
       let _ = std::fs::remove_dir_all(&extract_dir_for_task);
     }
-    std::fs::create_dir_all(&extract_dir_for_task)
-      .map_err(|e| format!("创建解压目录失败: {e}"))?;
+    std::fs::create_dir_all(&extract_dir_for_task).map_err(|e| format!("创建解压目录失败: {e}"))?;
 
     let status = std::process::Command::new("/usr/bin/tar")
       .arg("-xzf")
@@ -980,7 +1001,8 @@ fn fallback_community_qr() -> CommunityQrInfo {
     wechat_qr_data_url: None,
     wechat_id: "1134249277".to_string(),
     telegram_url: COMMUNITY_TELEGRAM_URL.to_string(),
-    group_tip: "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。".to_string(),
+    group_tip: "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"
+      .to_string(),
     github_url: COMMUNITY_DISCUSSIONS_URL.to_string(),
     updated_at: None,
     source: "fallback".to_string(),
@@ -1019,7 +1041,9 @@ async fn fetch_qr_image_data_url(
   client: &reqwest::Client,
   raw_url: Option<String>,
 ) -> Option<String> {
-  let qr_url_raw = raw_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+  let qr_url_raw = raw_url
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())?;
   let qr_url = Url::parse(&qr_url_raw).ok()?;
   if qr_url.scheme() != "https" {
     return None;
@@ -1054,7 +1078,10 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
     return Err("仅支持 HTTPS 远程配置".to_string());
   }
 
-  let client = build_http_client(&format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")), 5)?;
+  let client = build_http_client(
+    &format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")),
+    5,
+  )?;
   let resp = client
     .get(parsed)
     .send()
@@ -1069,13 +1096,25 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
     .map_err(|e| format!("解析交流群配置失败: {e}"))?;
 
   let mut info = fallback_community_qr();
-  if let Some(v) = cfg.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+  if let Some(v) = cfg
+    .title
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+  {
     info.title = v;
   }
-  if let Some(v) = cfg.subtitle.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+  if let Some(v) = cfg
+    .subtitle
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+  {
     info.subtitle = v;
   }
-  if let Some(v) = cfg.wechat_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+  if let Some(v) = cfg
+    .wechat_id
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+  {
     info.wechat_id = v;
   }
   if let Some(v) = cfg
@@ -1085,7 +1124,11 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   {
     info.telegram_url = v;
   }
-  if let Some(v) = cfg.group_tip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+  if let Some(v) = cfg
+    .group_tip
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+  {
     info.group_tip = v;
   }
   if let Some(v) = cfg
@@ -1095,7 +1138,10 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   {
     info.github_url = v;
   }
-  info.updated_at = cfg.updated_at.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+  info.updated_at = cfg
+    .updated_at
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
 
   info.qr_data_url = fetch_qr_image_data_url(&client, cfg.qr_url).await;
   info.wechat_qr_data_url = fetch_qr_image_data_url(&client, cfg.wechat_qr_url).await;

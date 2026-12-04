@@ -118,6 +118,191 @@ export interface ProxyTestResult {
   routeLabel?: string;
 }
 
+export interface ProxyGateEntry {
+  entryId: string;
+  displayName: string;
+  type: string;
+  fingerprint: string;
+  chainDepth?: number | null;
+  health?: string | null;
+  latencyMs?: number | null;
+  message?: string | null;
+}
+
+export interface ProxyGateAssignment {
+  accountId: string;
+  providerId: ProviderId;
+  uuid: string;
+  accountAlias?: string | null;
+  entryId: string;
+  displayName: string;
+  fingerprint: string;
+  port: number;
+  endpoint: string;
+  bindingValid: boolean;
+  allowed?: boolean | null;
+  health?: string | null;
+  latencyMs?: number | null;
+  error?: string | null;
+}
+
+export interface ProxyGateRuntimeAssignment {
+  accountId: string;
+  entryId: string;
+  fingerprint: string;
+  label: string;
+  endpoint: string;
+  upstreamProxyUrl?: string | null;
+  allowed: boolean;
+  bindingValid: boolean;
+  health?: string | null;
+  latencyMs?: number | null;
+  error?: string | null;
+}
+
+export interface ProxyGateStatus {
+  updatedAtMs: number;
+  poolPath?: string | null;
+  poolRevision?: string | null;
+  error?: string | null;
+  assignments: ProxyGateRuntimeAssignment[];
+}
+
+export interface ProxyGateSnapshot {
+  available: boolean;
+  running: boolean;
+  error?: string | null;
+  exePath?: string | null;
+  configPath?: string | null;
+  poolPath?: string | null;
+  entries: ProxyGateEntry[];
+  assignments: ProxyGateAssignment[];
+  status?: ProxyGateStatus | null;
+}
+
+export interface ProxyGateExecutableCandidate {
+  path: string;
+  source: string;
+  version?: string | null;
+  protocolVersion?: number | null;
+  compatible: boolean;
+  current: boolean;
+  modifiedAtMs?: number | null;
+}
+
+export interface ProxyPoolCandidate {
+  path: string;
+  source: string;
+  selected: boolean;
+  entryCount?: number | null;
+  revision?: string | null;
+  modifiedAtMs?: number | null;
+  error?: string | null;
+}
+
+export interface ProxyGateSetupSnapshot {
+  checkedAtMs: number;
+  required: boolean;
+  dataDir: string;
+  currentExePath: string;
+  configPath: string;
+  configExists: boolean;
+  selectedPoolPath?: string | null;
+  gateRunning: boolean;
+  controlAvailable: boolean;
+  gateCandidates: ProxyGateExecutableCandidate[];
+  poolCandidates: ProxyPoolCandidate[];
+  lastProbeAtMs?: number | null;
+  lastPoolRevision?: string | null;
+  environmentOverrides: string[];
+  applyAllowed: boolean;
+  error?: string | null;
+}
+
+export interface ProxyGateProbeEntry {
+  entryId: string;
+  displayName: string;
+  type: string;
+  proxyUrl: string;
+  fingerprint: string;
+  chainDepth?: number | null;
+  health: string;
+  latencyMs: number;
+  message?: string | null;
+}
+
+export interface ProxyGateProbeSnapshot {
+  available: boolean;
+  error?: string | null;
+  revision: string;
+  entries: ProxyGateProbeEntry[];
+}
+
+export interface ProxyPoolDiffEntry {
+  entryId: string;
+  displayName: string;
+  changeKinds: string[];
+  oldFingerprint?: string | null;
+  newFingerprint?: string | null;
+  oldProxyUrl?: string | null;
+  newProxyUrl?: string | null;
+}
+
+export interface ProxyPoolRevisionDiff {
+  checkedAtMs: number;
+  status:
+    | "initial"
+    | "unchanged"
+    | "changed"
+    | "source_changed"
+    | "unavailable";
+  currentRevision?: string | null;
+  confirmedRevision?: string | null;
+  lastObservedRevision?: string | null;
+  sourcePath?: string | null;
+  confirmedSourcePath?: string | null;
+  confirmedAtMs?: number | null;
+  lastObservedAtMs?: number | null;
+  entriesAdded: ProxyPoolDiffEntry[];
+  entriesRemoved: ProxyPoolDiffEntry[];
+  entriesChanged: ProxyPoolDiffEntry[];
+  affectedAccountIds: string[];
+  hasChanges: boolean;
+  canConfirmRevision: boolean;
+  error?: string | null;
+  cacheError?: string | null;
+}
+
+export interface ProxyGateDiagnosticItem {
+  code: string;
+  severity: "ok" | "warning" | "error";
+  title: string;
+  detail?: string | null;
+  repairHint?: string | null;
+}
+
+export interface ProxyGateDiagnostics {
+  checkedAtMs: number;
+  healthy: boolean;
+  running: boolean;
+  controlAvailable: boolean;
+  exePath: string;
+  exeExists: boolean;
+  configPath: string;
+  configExists: boolean;
+  poolPath?: string | null;
+  poolExists: boolean;
+  poolRevision?: string | null;
+  entryCount: number;
+  availableEntryCount: number;
+  assignmentCount: number;
+  orphanAssignmentCount: number;
+  missingBindingCount: number;
+  orphanAccountIds: string[];
+  missingBindingAccountIds: string[];
+  items: ProxyGateDiagnosticItem[];
+}
+
 export interface QuotaDetail {
   planLabel: string;
   planValue: string;
@@ -395,6 +580,25 @@ export interface UpdateProgressEvent {
 export interface InstallUpdateOutcome {
   status: string;
   message: string;
+}
+
+export interface UpdateBackupFile {
+  kind: string;
+  fileName: string;
+  sha256: string;
+  size: number;
+  restorable: boolean;
+}
+
+export interface UpdateBackupInfo {
+  backupId: string;
+  backupPath: string;
+  createdAtMs: number;
+  currentVersion: string;
+  targetVersion: string;
+  files: UpdateBackupFile[];
+  restorableFileCount: number;
+  verified: boolean;
 }
 
 export interface DownloadNoticeEvent {

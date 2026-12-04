@@ -3,7 +3,9 @@ use crate::protocol_client::{
   build_protocol_http_client, extract_markdown_media, ProtocolOutcome, ProtocolReply, CHROME_UA,
 };
 use crate::storage::QuotaDetail;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
+use reqwest::header::{
+  HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -86,7 +88,12 @@ fn json_headers(cookie_header: &str, accept: &str) -> HeaderMap {
 }
 
 fn web_headers(cookie_header: &str) -> HeaderMap {
-  common_headers(cookie_header, "application/json", "application/json", CHROME_UA)
+  common_headers(
+    cookie_header,
+    "application/json",
+    "application/json",
+    CHROME_UA,
+  )
 }
 
 fn parse_comma_int(raw: Option<&Value>) -> Option<u64> {
@@ -136,9 +143,7 @@ fn first_window_end_ms(section: Option<&Value>) -> Option<i64> {
   None
 }
 
-pub fn parse_quota_summary(
-  val: &Value,
-) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
+pub fn parse_quota_summary(val: &Value) -> (Option<String>, Option<u8>, Option<QuotaDetail>) {
   let Some(data) = val.get("data").filter(|v| v.is_object()) else {
     return (None, None, None);
   };
@@ -172,7 +177,11 @@ pub fn parse_quota_summary(
   let mut extra_item: Option<&Value> = None;
   if let Some(arr) = usage_arr {
     for item in arr {
-      let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+      let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
       let cat = item.get("category").and_then(|v| v.as_i64()).unwrap_or(0);
       if primary_item.is_none() && (title == "套餐" || cat == 1) {
         primary_item = Some(item);
@@ -184,7 +193,9 @@ pub fn parse_quota_summary(
       primary_item = arr.first();
     }
     if extra_item.is_none() && arr.len() > 1 {
-      extra_item = arr.iter().find(|it| !std::ptr::eq(*it, primary_item.unwrap()));
+      extra_item = arr
+        .iter()
+        .find(|it| !std::ptr::eq(*it, primary_item.unwrap()));
     }
   }
 
@@ -292,7 +303,11 @@ pub fn parse_quota_summary(
     plan_value,
     plan_subtext: end_date,
     plan_used_percent: primary_pct.or(computed_pct),
-    extra_label: if extra_value.is_some() { extra_title } else { None },
+    extra_label: if extra_value.is_some() {
+      extra_title
+    } else {
+      None
+    },
     extra_value,
     extra_subtext: None,
     extra_used_percent: extra_pct,
@@ -391,8 +406,9 @@ pub async fn fetch_account_status(
     .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
     .map(ToString::to_string);
 
-  let quota_url =
-    format!("{XIAODOU_API_ORIGIN}/alice/commerce/sale/subscription/quota/summary/?aid={XIAODOU_AID}");
+  let quota_url = format!(
+    "{XIAODOU_API_ORIGIN}/alice/commerce/sale/subscription/quota/summary/?aid={XIAODOU_AID}"
+  );
   let (bot_res, quota_res) = tokio::join!(
     fetch_launch_bot_id(&client, cookie_header),
     client
@@ -773,9 +789,7 @@ impl XiaodouSseAccumulator {
 
     if trimmed_ev == "FULL_MSG_NOTIFY" {
       let msg_obj = val.get("message").unwrap_or(&val);
-      if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2)
-        || user_type.is_none()
-      {
+      if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2) || user_type.is_none() {
         let txt = extract_text_from_message_obj(msg_obj);
         if !txt.trim().is_empty() {
           self.full_text = txt;
@@ -789,10 +803,7 @@ impl XiaodouSseAccumulator {
         let _patch_type = p.get("patch_type").and_then(|v| v.as_i64()).unwrap_or(0);
         let overwrite = false;
         let pv = p.get("patch_value").unwrap_or(&Value::Null);
-        let top_block_id = p
-          .get("patch_object")
-          .and_then(|v| v.as_str())
-          .unwrap_or("");
+        let top_block_id = p.get("patch_object").and_then(|v| v.as_str()).unwrap_or("");
 
         if let Some(blocks) = pv.get("content_block").and_then(|v| v.as_array()) {
           for (idx, b) in blocks.iter().enumerate() {
@@ -820,7 +831,11 @@ impl XiaodouSseAccumulator {
             let t = if s.trim_start().starts_with('{') {
               serde_json::from_str::<Value>(s)
                 .ok()
-                .and_then(|j| j.get("text").and_then(|v| v.as_str()).map(ToString::to_string))
+                .and_then(|j| {
+                  j.get("text")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                })
                 .unwrap_or_default()
             } else {
               s.to_string()
@@ -1146,8 +1161,8 @@ fn build_qr_http_client(proxy_url: Option<&url::Url>) -> Result<reqwest::Client,
     .redirect(reqwest::redirect::Policy::none());
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造扫码代理失败: {e}"))?;
+    let proxy =
+      reqwest::Proxy::all(effective.as_str()).map_err(|e| format!("构造扫码代理失败: {e}"))?;
     builder = builder.proxy(proxy);
   }
   builder
@@ -1237,7 +1252,10 @@ pub fn parse_set_cookie_header(raw: &str, default_domain: &str) -> Option<Import
   }
 
   let bare_domain = domain.trim_start_matches('.');
-  if deleted || (value.is_empty() && max_age_secs.is_none()) || !is_allowed_passport_host(bare_domain) {
+  if deleted
+    || (value.is_empty() && max_age_secs.is_none())
+    || !is_allowed_passport_host(bare_domain)
+  {
     return None;
   }
 
@@ -1253,7 +1271,11 @@ pub fn parse_set_cookie_header(raw: &str, default_domain: &str) -> Option<Import
   })
 }
 
-fn collect_set_cookies(headers: &HeaderMap, default_host: &str, out: &mut BTreeMap<(String, String), ImportedCookieSpec>) {
+fn collect_set_cookies(
+  headers: &HeaderMap,
+  default_host: &str,
+  out: &mut BTreeMap<(String, String), ImportedCookieSpec>,
+) {
   for val in headers.get_all(SET_COOKIE) {
     if let Ok(raw) = val.to_str() {
       if let Some(spec) = parse_set_cookie_header(raw, default_host) {
@@ -1334,7 +1356,10 @@ pub async fn create_qr_login(proxy_url: Option<&url::Url>) -> Result<XiaodouQrSe
       continue;
     };
     let data = val.get("data").unwrap_or(&Value::Null);
-    let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let err_code = data
+      .get("error_code")
+      .and_then(|v| v.as_i64())
+      .unwrap_or(-1);
     let token = data
       .get("token")
       .and_then(|v| v.as_str())
@@ -1346,7 +1371,10 @@ pub async fn create_qr_login(proxy_url: Option<&url::Url>) -> Result<XiaodouQrSe
       .and_then(|v| v.as_str())
       .map(str::trim)
       .unwrap_or("");
-    let expire_time = data.get("expire_time").and_then(|v| v.as_i64()).unwrap_or(0);
+    let expire_time = data
+      .get("expire_time")
+      .and_then(|v| v.as_i64())
+      .unwrap_or(0);
     if err_code == 0 && !token.is_empty() && !qrcode.is_empty() {
       return Ok(XiaodouQrSession {
         token,
@@ -1560,8 +1588,9 @@ async fn bootstrap_passport_csrf(
   if let Some(tok) = extract_passport_csrf_token(cookie_map) {
     return Some(tok);
   }
-  let csrf_url =
-    format!("{XIAODOU_ACCOUNTS_ORIGIN}/passport/safe/csrf_token/?aid=497858&account_sdk_source=web");
+  let csrf_url = format!(
+    "{XIAODOU_ACCOUNTS_ORIGIN}/passport/safe/csrf_token/?aid=497858&account_sdk_source=web"
+  );
   if let Ok(resp) = client
     .get(&csrf_url)
     .header(USER_AGENT, CHROME_UA)
@@ -1618,14 +1647,18 @@ pub fn normalize_sms_mobile(raw: &str) -> Result<String, String> {
     }
     return Ok(format!("+{rest}"));
   }
-  if cleaned.len() == 11 && cleaned.starts_with('1') && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+  if cleaned.len() == 11 && cleaned.starts_with('1') && cleaned.bytes().all(|b| b.is_ascii_digit())
+  {
     return Ok(format!("+86 {cleaned}"));
   }
   Err("请输入有效的手机号（11 位大陆手机号或带 +区号）".to_string())
 }
 
 fn format_passport_sms_error(data: &Value, raw_text: &str, fallback: &str) -> String {
-  let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+  let err_code = data
+    .get("error_code")
+    .and_then(|v| v.as_i64())
+    .unwrap_or(-1);
   let captcha = data
     .get("captcha")
     .and_then(|v| v.as_str())
@@ -1720,7 +1753,10 @@ pub async fn send_sms_code(
     serde_json::from_str(&raw_text).map_err(|e| format!("解析验证码响应失败: {e}"))?;
   let data = val.get("data").unwrap_or(&Value::Null);
   let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
-  let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+  let err_code = data
+    .get("error_code")
+    .and_then(|v| v.as_i64())
+    .unwrap_or(-1);
   if msg.eq_ignore_ascii_case("success") || err_code == 0 {
     let retry_after_secs = data
       .get("retry_time")
@@ -1742,7 +1778,11 @@ pub async fn verify_sms_login(
   pre_cookies: &[ImportedCookieSpec],
 ) -> Result<XiaodouSmsLoginResult, String> {
   let mobile = normalize_sms_mobile(raw_mobile)?;
-  let code: String = raw_code.trim().chars().filter(|c| !c.is_whitespace()).collect();
+  let code: String = raw_code
+    .trim()
+    .chars()
+    .filter(|c| !c.is_whitespace())
+    .collect();
   if !(4..=8).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
     return Err("请输入 4-8 位短信验证码".to_string());
   }
@@ -1803,10 +1843,17 @@ pub async fn verify_sms_login(
     serde_json::from_str(&raw_text).map_err(|e| format!("解析短信登录响应失败: {e}"))?;
   let data = val.get("data").unwrap_or(&Value::Null);
   let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
-  let err_code = data.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+  let err_code = data
+    .get("error_code")
+    .and_then(|v| v.as_i64())
+    .unwrap_or(-1);
 
   if !(msg.eq_ignore_ascii_case("success") || err_code == 0) {
-    return Err(format_passport_sms_error(data, &raw_text, "短信验证码登录失败"));
+    return Err(format_passport_sms_error(
+      data,
+      &raw_text,
+      "短信验证码登录失败",
+    ));
   }
 
   let redir = data.get("redirect_url").and_then(|v| v.as_str());
@@ -1871,7 +1918,11 @@ mod tests {
     assert_eq!(d.plan_used_percent, Some(25));
     assert_eq!(d.extra_label.as_deref(), Some("赠送额度"));
     assert_eq!(d.extra_value.as_deref(), Some("已用 0 / 4,800"));
-    assert!(d.plan_subtext.as_deref().unwrap_or("").starts_with("有效期至 "));
+    assert!(d
+      .plan_subtext
+      .as_deref()
+      .unwrap_or("")
+      .starts_with("有效期至 "));
   }
 
   #[test]
@@ -2050,10 +2101,15 @@ mod tests {
     assert_eq!(parsed.max_age_secs, Some(2592000));
     assert_eq!(parsed.same_site.as_deref(), Some("none"));
 
-    assert!(parse_set_cookie_header("sessionid=; Max-Age=0; Domain=.doubao.com", "doubao.com").is_none());
+    assert!(
+      parse_set_cookie_header("sessionid=; Max-Age=0; Domain=.doubao.com", "doubao.com").is_none()
+    );
     assert!(parse_set_cookie_header("foo=bar; Domain=.evil.com", "doubao.com").is_none());
 
-    assert_eq!(normalize_qr_data_url("iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(
+      normalize_qr_data_url("iVBORw0KGgo="),
+      "data:image/png;base64,iVBORw0KGgo="
+    );
     assert_eq!(
       normalize_qr_data_url("data:image/png;base64,ABC"),
       "data:image/png;base64,ABC"
@@ -2085,9 +2141,13 @@ mod tests {
 
     let risk = json!({ "error_code": 1104, "captcha": "slide" });
     assert!(format_passport_sms_error(&risk, "", "err").contains("扫码登录"));
-    assert!(format_passport_sms_error(&json!({ "error_code": 4038 }), "", "err").contains("扫码登录"));
+    assert!(
+      format_passport_sms_error(&json!({ "error_code": 4038 }), "", "err").contains("扫码登录")
+    );
     assert!(format_passport_sms_error(&json!({ "error_code": 2156 }), "", "err").contains("2156"));
-    assert!(format_passport_sms_error(&json!({ "error_code": 2191 }), "", "err").contains("扫码登录"));
+    assert!(
+      format_passport_sms_error(&json!({ "error_code": 2191 }), "", "err").contains("扫码登录")
+    );
     assert!(format_passport_sms_error(&json!({ "error_code": 1454 }), "", "err").contains("多个"));
 
     let q = base_passport_web_query();
@@ -2099,7 +2159,9 @@ mod tests {
     b.insert("type", xor_mix_encode("24"));
     let (sign, qs) = compute_passport_sign_qs(&q, &b);
     assert_eq!(sign.len(), 64);
-    assert!(sign.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(sign
+      .bytes()
+      .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     let expected_keys = q.keys().copied().collect::<Vec<_>>().join(",");
     assert_eq!(qs, xor_mix_encode(&expected_keys));
   }

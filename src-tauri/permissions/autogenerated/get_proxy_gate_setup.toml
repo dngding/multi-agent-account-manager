@@ -1,0 +1,10 @@
+
+[[permission]]
+identifier = "allow-get-proxy-gate-setup"
+description = "Enables the get_proxy_gate_setup command without any pre-configured scope."
+commands.allow = ["get_proxy_gate_setup"]
+
+[[permission]]
+identifier = "deny-get-proxy-gate-setup"
+description = "Denies the get_proxy_gate_setup command without any pre-configured scope."
+commands.deny = ["get_proxy_gate_setup"]

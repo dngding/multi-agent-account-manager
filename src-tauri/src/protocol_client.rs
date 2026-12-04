@@ -6,7 +6,8 @@ use std::time::Duration;
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
+static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> =
+  OnceLock::new();
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,8 +52,8 @@ pub fn build_fresh_protocol_http_client(
 
   if let Some(upstream) = proxy_url {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
-      .map_err(|e| format!("构造协议代理失败: {e}"))?;
+    let proxy =
+      reqwest::Proxy::all(effective.as_str()).map_err(|e| format!("构造协议代理失败: {e}"))?;
     builder = builder.proxy(proxy);
   }
 
@@ -158,16 +159,21 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
             && seen.insert(url.to_string())
           {
             let lower = url.to_ascii_lowercase();
-            let kind = if lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mov") {
-              "video"
-            } else {
-              "image"
-            };
+            let kind =
+              if lower.contains(".mp4") || lower.contains(".webm") || lower.contains(".mov") {
+                "video"
+              } else {
+                "image"
+              };
             out.push(GroupMediaAttachment {
               kind: kind.to_string(),
               url: url.to_string(),
               mime_type: None,
-              name: if alt.is_empty() { None } else { Some(alt.to_string()) },
+              name: if alt.is_empty() {
+                None
+              } else {
+                Some(alt.to_string())
+              },
             });
           }
           i = url_start + close_paren + 1;

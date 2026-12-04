@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-account-with-proxy-gate"
+description = "Enables the add_account_with_proxy_gate command without any pre-configured scope."
+commands.allow = ["add_account_with_proxy_gate"]
+
+[[permission]]
+identifier = "deny-add-account-with-proxy-gate"
+description = "Denies the add_account_with_proxy_gate command without any pre-configured scope."
+commands.deny = ["add_account_with_proxy_gate"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rebind-proxy-gate-account"
+description = "Enables the rebind_proxy_gate_account command without any pre-configured scope."
+commands.allow = ["rebind_proxy_gate_account"]
+
+[[permission]]
+identifier = "deny-rebind-proxy-gate-account"
+description = "Denies the rebind_proxy_gate_account command without any pre-configured scope."
+commands.deny = ["rebind_proxy_gate_account"]

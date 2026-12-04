@@ -53,6 +53,8 @@
 - **快捷切号、托盘、代理与深色模式**：
   - 支持 `⌘1~9` / `Ctrl+1~9` 及 `⌘↑`/`⌘↓`/`⌘[`/`⌘]` 快捷切号，全局呼出/隐藏快捷键，关闭最小化到系统托盘，随系统切换深色模式。
   - 支持每个账号独立 HTTP CONNECT / SOCKS5（含无认证与账密认证）代理及 **跨渠道路由器代理池**（支持 `{account}` 粘性会话模板、端口区间展开、批量延迟测速、状态图标指示与故障自动切换），支持 macOS / Windows / iOS，展示认证 Cookie 剩余有效期，一键复制当前账号 Cookie，并支持客户端内 GitHub Releases `SHA-256` 校验覆盖更新。
+  - 适配版只从本 fork 的 Releases 检查更新；Windows 安装前会校验 SHA-256、备份当前程序、账号索引、Proxy Gate 和代理池来源配置。
+- **Windows Proxy Gate（可选）**：已适配上游 v0.4.1。首次使用可在 **设置 → Proxy Gate 账号网络隔离** 打开配置向导，自动发现本机 Gate 与 `sidecar.yaml`，显示版本、PGCP/1、入口数和检测时间；多个候选必须由用户明确选择。向导仅写叠号应用数据目录，不修改系统代理、TUN 或防火墙。新增账号或编辑已有账号时，可从本地 Mihomo / Clash 固定入口池选择代理；代理池自动检测并按可用性与延迟排序，每个账号获得独立的固定 `127.0.0.1:191xx` 入口。新增流程会在账号落盘和页面打开前完成绑定与预检，失败即回滚，不会生成直连账号。Gate 前台与托盘模式均提供带 token 校验的 PGCP/1 本机控制协议，托盘可与叠号同时运行，增删绑定或切换代理池无需重启。Proxy Gate 与上游 `proxy_pool_id` / `proxy_pool_node_id` 互斥：启用 Gate 时会清空池字段，退出 Gate 后才可重新选择上游代理池或手动代理。代理池每周更新会热重载，叠号在启动、重新聚焦和最长每 6 小时一次的比较中显示新增、删除、入口指纹漂移及受影响账号；已确认基线、最近成功观察和受影响关系只保存在应用数据目录，不改账号绑定。入口删除、静态链变化或上游断线时 fail-closed，不回退直连。账号代理区域提供诊断，可检查 Gate、控制面、代理池、周更差异、入口、孤立绑定和端口关系，不触发测速也不修改绑定。Android 仅保留独立 WebView 会话隔离，不包含这套按账号代理网络隔离。详见[Proxy Gate 接入说明](docs/proxy-gate-integration.md)。
 
 ---
 
@@ -93,7 +95,7 @@
 2. 当多个 Muse 账号共用同一代理或均走系统默认代理时，保持默认开启可避免多实例并发请求触发 IP 频控；若已为各账号分别配置独立出口代理，可关闭隔离开关以恢复全部后台预热。
 3. iOS / Android 移动端每次仅单开当前账号会话，返回即关闭，无后台保活与定时轮询，无需额外配置。
 
-### 5. 为每个账号单独配置代理（代理池 / Resin / Clash Verge）
+### 5. 为每个账号单独配置代理（代理池 / Proxy Gate / Clash Verge）
 
 #### 方式一：内置「路由器代理池」（推荐，支持多对多绑定与粘性路由）
 
@@ -108,7 +110,11 @@
 2. 点击 **「全部测速」** 批量检测节点延迟，勾选需要绑定的账号（支持联动自动应用默认时区）并保存。
 3. 叠号会为同池内账号优先分配固定出口节点（粘性路由），并在节点异常时自动故障转移切换，账号卡片图标会直观显示代理在线/离线/未配置状态。配合 [Resin](https://github.com/Resinat/Resin) 代理池网关的 `http://{account}:TOKEN@host:port` 格式即可免去手动维护多端口策略脚本。
 
-#### 方式二：单账号绑定 Clash Verge 多端口（Windows / macOS）
+#### 方式二：Windows Proxy Gate 原子隔离
+
+在 Windows 账号的「修改代理」中切换到 **Proxy Gate**，选择代理池入口并保存。叠号会为账号分配固定本地端点，并在每次打开前重新执行预检。需要周更确认、原子重绑、诊断或完整备份恢复时，见 [Proxy Gate 接入说明](docs/proxy-gate-integration.md)。
+
+#### 方式三：单账号绑定 Clash Verge 多端口（Windows / macOS）
 
 1. **添加全局扩展脚本**：打开 **Clash Verge**，进入左侧 **「订阅」** 页面，找到 **「全局扩展脚本」**，右键选择 **「编辑文件」**，写入以下脚本：
 
@@ -196,7 +202,7 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/ldjx7/multi-agent-account-manager/releases) 下载对应平台安装包：
+前往 [适配版 GitHub Releases](https://github.com/dngding/multi-agent-account-manager/releases) 下载对应平台安装包：
 
 | 平台 | 下载文件 | 架构 / 系统要求 |
 | --- | --- | --- |
@@ -244,6 +250,13 @@
    - 依赖系统内置的 Microsoft Edge WebView2 Runtime。Windows 11 默认已自带；部分精简版或老旧 Windows 10 若首次打开空白或无法启动，请前往 [Microsoft Edge WebView2 官方下载页](https://developer.microsoft.com/microsoft-edge/webview2/) 安装「常青独立安装程序（x64）」。
 4. **安装权限与数据保留**：
    - 如安装到受系统保护目录需通过 UAC 授权。账号配置与各账号独立 WebView2 数据目录均保存在 `%APPDATA%\com.ldjx.accountmanager\`，覆盖安装或应用内更新均不会清除已有登录状态。
+   - Windows 应用内更新会在 `%APPDATA%\com.ldjx.accountmanager\update-backups\pre-update-*` 备份当前叠号、Proxy Gate、账号索引和 Gate 配置。更新弹窗可列出最近 3 份备份并选择“安排恢复并退出”；叠号会停止 Gate 后自动退出，下次启动时在 SessionManager 与 Gate 初始化前恢复账号、Gate 配置、代理池来源、代理池周更基线、站点适配和 Gate 程序。恢复会先校验全部文件、暂存全部新文件，再逐个原子替换；中途失败会按相反顺序回滚。待恢复计划记录 Gate 原先是否运行，恢复失败会阻断启动；只有 Gate 运行状态处理完成后才删除计划。失败现场写入 `%APPDATA%\com.ldjx.accountmanager\.restore-transaction-*`。主程序文件已备份，但运行中的主程序不能自行替换，完整二进制回滚仍需独立更新助手。WebView2 profile 不在备份范围内，也不会由安装器主动清除。
+
+5. **Proxy Gate 首次配置**：
+   - 在叠号左下角打开 **设置 → Proxy Gate 账号网络隔离 → 打开配置向导**。
+   - 选择自动发现的 Gate 和机场订阅生成的 `sidecar.yaml`；候选不唯一时不会自动猜测。
+   - 可先“检测并排序”，再用“仅保存配置”或“保存并启动”。“仅保存配置”会保留 Gate 原有运行状态；安装采用带 SHA-256、断电恢复和多实例锁的持久化事务。向导不会写系统代理、TUN、防火墙或其他项目的 Mihomo 配置。
+   - 如检测到 `PROXY_GATE_EXE`、`PROXY_GATE_CONFIG` 或 `DIEHAO_PROXY_POOL_FILE`，向导会禁止应用并显示冲突，避免出现“界面成功但实际仍读旧路径”。
 
 ### Android 安装注意事项
 
@@ -262,7 +275,7 @@
 
 ## 应用内更新与发版
 
-- **客户端检查更新**：桌面端点击左侧栏底部「更新」按钮，移动端在 **「我的 → 检查更新」** 检查最新版本，可一键下载校验安装（iOS 跳转至发布页下载最新 IPA）；启动后也会静默检查一次并展示红点提醒。
+- **客户端检查更新**：桌面端点击左侧栏底部「更新」按钮，移动端在 **「我的 → 检查更新」** 检查最新版本，可一键下载校验安装（iOS 跳转至发布页下载最新 IPA）；启动后也会静默检查一次并展示红点提醒。适配版只从本 fork 的 Releases 检查更新。Windows 会先校验 SHA-256、停止 Proxy Gate 并创建更新前备份，再启动安装器。若升级后应用仍可启动，可在更新弹窗选择备份并安排重启恢复；若主程序本身无法启动，可按 `backup-manifest.json` 手工恢复数据，主程序二进制自动回滚仍待独立更新助手。
 - **维护者发布新版本**：
   1. 同步更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的应用版本号。
   2. 提交并推送 `v*` 标签（GitHub Actions 将自动编译四端安装包（macOS / Windows / Android / iOS）、生成 `latest.json` 并创建 Release）：
@@ -276,7 +289,7 @@
 
 ## 本地开发
 
-环境要求：Node.js 22+、Rust 1.85+；Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
+环境要求：Node.js 22+、Rust 1.85+；独立 Proxy Gate 使用 Rust 1.88+。Android 构建需配置 Android SDK 与 NDK 26+；iOS 构建需在 macOS 上安装 Xcode。
 
 ```bash
 npm ci

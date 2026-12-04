@@ -27,7 +27,8 @@ const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
-static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
+static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> =
+  OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -108,7 +109,9 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-ch-ua"),
-    reqwest::header::HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""),
+    reqwest::header::HeaderValue::from_static(
+      "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"",
+    ),
   );
   h.insert(
     reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
@@ -197,15 +200,25 @@ fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
 }
 
 fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
-  let s = if node.get("subscription").and_then(|sub| sub.get("usage")).is_some() {
+  let s = if node
+    .get("subscription")
+    .and_then(|sub| sub.get("usage"))
+    .is_some()
+  {
     node.get("subscription")?
   } else {
     node
   };
   let u = s.get("usage")?.as_object()?;
-  let has_usage_keys = ["state", "percentUsed", "percent_used", "quotaStatus", "quota_status"]
-    .iter()
-    .any(|k| u.contains_key(*k));
+  let has_usage_keys = [
+    "state",
+    "percentUsed",
+    "percent_used",
+    "quotaStatus",
+    "quota_status",
+  ]
+  .iter()
+  .any(|k| u.contains_key(*k));
   if !has_usage_keys {
     return None;
   }
@@ -347,7 +360,10 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
   Some((Some(plan_value), rem_pct, detail))
 }
 
-fn find_muse_sub_in_value(val: &Value, depth: u8) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
+fn find_muse_sub_in_value(
+  val: &Value,
+  depth: u8,
+) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
   if depth > 4 {
     return None;
   }
@@ -374,7 +390,9 @@ fn find_muse_sub_in_value(val: &Value, depth: u8) -> Option<(Option<String>, Opt
   None
 }
 
-fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
+fn parse_muse_subscription_response(
+  body: &str,
+) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
   for line in body.lines() {
     let trimmed = line.trim();
     let Some(start) = trimmed.find(['{', '[']) else {
@@ -568,7 +586,11 @@ pub async fn fetch_gateway_creds(
       if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
         leased = Some((
           vm_id.to_string(),
-          if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
+          if vm_name.is_empty() {
+            vm_id.to_string()
+          } else {
+            vm_name.to_string()
+          },
           gw.to_string(),
         ));
         break;
@@ -593,7 +615,11 @@ pub async fn fetch_gateway_creds(
   let Ok(tok_json) = tok_resp.json::<Value>().await else {
     return ProtocolOutcome::FallbackWebView("Muse token JSON 无效".to_string());
   };
-  let Some(auth_token) = tok_json.get("token").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
+  let Some(auth_token) = tok_json
+    .get("token")
+    .and_then(|s| s.as_str())
+    .filter(|s| !s.is_empty())
+  else {
     return ProtocolOutcome::FallbackWebView("Muse 缺少 gateway auth_token".to_string());
   };
 
@@ -622,7 +648,9 @@ pub async fn fetch_gateway_creds(
     .as_deref()
     .is_some_and(|t| t.starts_with("delegation."))
   {
-    return ProtocolOutcome::FallbackWebView("机密 VM (CVM) 需网页端证明，自动回退 WebView".to_string());
+    return ProtocolOutcome::FallbackWebView(
+      "机密 VM (CVM) 需网页端证明，自动回退 WebView".to_string(),
+    );
   }
 
   ProtocolOutcome::Ok(MuseGatewayCreds {
@@ -709,7 +737,11 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
     match wire {
       0 => {
         let v = read_varint(&mut pos)?;
-        out.push(PbField { field, int: Some(v), bytes: None });
+        out.push(PbField {
+          field,
+          int: Some(v),
+          bytes: None,
+        });
       }
       2 => {
         let len = read_varint(&mut pos)? as usize;
@@ -744,16 +776,13 @@ fn encrypt_noise_request(
   path: &str,
   body: &[u8],
 ) -> Result<Vec<Vec<u8>>, String> {
-  let mut app = PbWriter::new()
-    .string(1, verb)
-    .string(2, path)
-    .bytes(
-      3,
-      &PbWriter::new()
-        .string(1, "Accept-Encoding")
-        .string(2, "identity")
-        .finish(),
-    );
+  let mut app = PbWriter::new().string(1, verb).string(2, path).bytes(
+    3,
+    &PbWriter::new()
+      .string(1, "Accept-Encoding")
+      .string(2, "identity")
+      .finish(),
+  );
   if verb != "GET" || !body.is_empty() {
     app = app.bytes(
       3,
@@ -767,7 +796,10 @@ fn encrypt_noise_request(
     app = app.bytes(4, body);
   }
   let app_bytes = app.bool(5, true).finish();
-  let service_frame = PbWriter::new().uint(1, stream_id).bytes(2, &app_bytes).finish();
+  let service_frame = PbWriter::new()
+    .uint(1, stream_id)
+    .bytes(2, &app_bytes)
+    .finish();
   let mut sr_writer = PbWriter::new();
   if service != 0 {
     sr_writer = sr_writer.uint(1, service);
@@ -1016,7 +1048,10 @@ impl MuseNoiseConn {
       }
     }
     let trimmed = self.sub_line_buf.trim();
-    if !trimmed.is_empty() && trimmed.ends_with('}') && serde_json::from_str::<Value>(trimmed).is_ok() {
+    if !trimmed.is_empty()
+      && trimmed.ends_with('}')
+      && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
       let whole = std::mem::take(&mut self.sub_line_buf);
       self.queued_sub_lines.push_back(whole.trim().to_string());
     }
@@ -1030,7 +1065,9 @@ impl MuseNoiseConn {
         break;
       }
       match self.read_next_event(deadline - now).await {
-        Ok(MuseStreamEvent::Response { stream_id: 1, body, .. }) => {
+        Ok(MuseStreamEvent::Response {
+          stream_id: 1, body, ..
+        }) => {
           self.push_sub_bytes(&body);
           break;
         }
@@ -1068,10 +1105,13 @@ impl MuseNoiseConn {
       if now >= deadline {
         return Err(format!("Muse Noise 请求 {path} 超时"));
       }
-      let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
-        MuseReadErr::Timeout => format!("Muse Noise 请求 {path} 超时"),
-        MuseReadErr::Fatal(msg) => msg,
-      })?;
+      let ev = self
+        .read_next_event(deadline - now)
+        .await
+        .map_err(|e| match e {
+          MuseReadErr::Timeout => format!("Muse Noise 请求 {path} 超时"),
+          MuseReadErr::Fatal(msg) => msg,
+        })?;
       match ev {
         MuseStreamEvent::Response {
           stream_id,
@@ -1118,9 +1158,8 @@ impl MuseNoiseConn {
     let json_val = if resp_bytes.is_empty() {
       Value::Null
     } else {
-      serde_json::from_slice::<Value>(&resp_bytes).unwrap_or_else(|_| {
-        Value::String(String::from_utf8_lossy(&resp_bytes).to_string())
-      })
+      serde_json::from_slice::<Value>(&resp_bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_bytes).to_string()))
     };
     Ok((resp_status, json_val))
   }
@@ -1130,7 +1169,13 @@ impl MuseNoiseConn {
     ignored_ids: &HashSet<String>,
   ) -> Option<DirectApprovalRequest> {
     let val = match self
-      .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
+      .unary_json(
+        SERVICE_SENTINEL,
+        "GET",
+        "/approvals",
+        &[],
+        Duration::from_secs(8),
+      )
       .await
     {
       Ok((status, val)) if (200..300).contains(&status) => val,
@@ -1202,13 +1247,21 @@ fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
 fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectApprovalRequest {
   let display = item.get("display");
   let title = display
-    .and_then(|d| d.get("title").or_else(|| d.get("heading")).or_else(|| d.get("label")))
+    .and_then(|d| {
+      d.get("title")
+        .or_else(|| d.get("heading"))
+        .or_else(|| d.get("label"))
+    })
     .or_else(|| item.get("title"))
     .and_then(|v| v.as_str())
     .map(str::trim)
     .filter(|s| !s.is_empty());
   let desc = display
-    .and_then(|d| d.get("summary").or_else(|| d.get("description")).or_else(|| d.get("subtitle")))
+    .and_then(|d| {
+      d.get("summary")
+        .or_else(|| d.get("description"))
+        .or_else(|| d.get("subtitle"))
+    })
     .or_else(|| item.get("summary"))
     .or_else(|| item.get("description"))
     .or_else(|| item.get("command"))
@@ -1326,7 +1379,11 @@ fn build_muse_upload_rel_path(filename: &str, idx: usize) -> String {
     })
     .take(48)
     .collect();
-  let safe_stem = if safe_stem.is_empty() { "file" } else { &safe_stem };
+  let safe_stem = if safe_stem.is_empty() {
+    "file"
+  } else {
+    &safe_stem
+  };
   let safe_ext: String = ext
     .chars()
     .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
@@ -1427,7 +1484,8 @@ async fn connect_muse_noise(
   let mut connected_ws = None;
   let mut last_ws_err = None;
   for attempt in 0..2 {
-    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
+    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await
+    {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1456,13 +1514,14 @@ async fn connect_muse_noise(
       q.append_pair("request_id", &request_id);
     }
 
-    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
-      Ok(s) => s,
-      Err(e) => {
-        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
-        continue;
-      }
-    };
+    let tcp_stream =
+      match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
+        Ok(s) => s,
+        Err(e) => {
+          last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+          continue;
+        }
+      };
 
     match tokio::time::timeout(
       Duration::from_secs(12),
@@ -1494,7 +1553,10 @@ async fn connect_muse_noise(
     Ok(kp) => kp,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
   };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
+  let mut hs = match builder
+    .local_private_key(&keypair.private)
+    .build_initiator()
+  {
     Ok(h) => h,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
   };
@@ -1504,7 +1566,11 @@ async fn connect_muse_noise(
     Ok(n) => n,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
   };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
+  if ws
+    .send(Message::Binary(buf[..len1].to_vec().into()))
+    .await
+    .is_err()
+  {
     return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
   }
 
@@ -1525,7 +1591,11 @@ async fn connect_muse_noise(
     Ok(n) => n,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
   };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
+  if ws
+    .send(Message::Binary(buf[..len3].to_vec().into()))
+    .await
+    .is_err()
+  {
     return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
   }
 
@@ -1748,9 +1818,17 @@ async fn process_muse_event_line(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                   let url_low = url.to_ascii_lowercase();
-                  let is_media_ext = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm"]
-                    .iter()
-                    .any(|ext| url_low.split(['?', '#']).next().unwrap_or("").ends_with(ext));
+                  let is_media_ext = [
+                    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm",
+                  ]
+                  .iter()
+                  .any(|ext| {
+                    url_low
+                      .split(['?', '#'])
+                      .next()
+                      .unwrap_or("")
+                      .ends_with(ext)
+                  });
                   let is_media = ptype == "image"
                     || ptype == "video"
                     || p.get("image_url").is_some()
@@ -1759,9 +1837,15 @@ async fn process_muse_event_line(
                   if is_media {
                     let kind = if ptype == "video" { "video" } else { "image" };
                     let final_url = if kind == "image" {
-                      fetch_media_as_data_url(client, cookie_header, url, "image/png", 4 * 1024 * 1024)
-                        .await
-                        .unwrap_or_else(|| url.to_string())
+                      fetch_media_as_data_url(
+                        client,
+                        cookie_header,
+                        url,
+                        "image/png",
+                        4 * 1024 * 1024,
+                      )
+                      .await
+                      .unwrap_or_else(|| url.to_string())
                     } else {
                       url.to_string()
                     };
@@ -1801,7 +1885,10 @@ async fn process_muse_event_line(
         }
       }
       let mut appended = false;
-      if !state.cur_msg_has_text && !msg_text.trim().is_empty() && msg_text.trim() != state.reply_text.trim() {
+      if !state.cur_msg_has_text
+        && !msg_text.trim().is_empty()
+        && msg_text.trim() != state.reply_text.trim()
+      {
         if !state.reply_text.trim().is_empty() {
           state.reply_text.push_str("\n\n");
         }
@@ -1850,9 +1937,7 @@ async fn process_muse_event_line(
     }
     _ => {
       let ev_low = ev_name.to_ascii_lowercase();
-      if ev_low.starts_with("tool.")
-        || ev_low.contains("tool_call")
-        || ev_low.contains("tool_use")
+      if ev_low.starts_with("tool.") || ev_low.contains("tool_call") || ev_low.contains("tool_use")
       {
         state.settle_deadline = None;
       }
@@ -2115,7 +2200,13 @@ pub async fn send_and_stream_reply(
 
   let sub_body = serde_json::json!({ "delta_stream": true }).to_string();
   if let Err(e) = conn
-    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+    .send_request_with_id(
+      1,
+      SERVICE_DAEMON,
+      "POST",
+      "/chat/subscribe",
+      sub_body.as_bytes(),
+    )
     .await
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
@@ -2142,13 +2233,26 @@ pub async fn send_and_stream_reply(
   .to_string();
   let stream_sid = conn.alloc_stream_id();
   if let Err(e) = conn
-    .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
+    .send_request_with_id(
+      stream_sid,
+      SERVICE_DAEMON,
+      "POST",
+      "/chat/stream",
+      chat_body.as_bytes(),
+    )
     .await
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
   }
 
-  stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, HashSet::new()).await
+  stream_muse_reply(
+    &mut conn,
+    &client,
+    cookie_header,
+    progress_tx,
+    HashSet::new(),
+  )
+  .await
 }
 
 pub async fn resolve_approval_and_resume(
@@ -2189,7 +2293,13 @@ pub async fn resolve_approval_and_resume(
 
   let sub_body = serde_json::json!({ "delta_stream": true }).to_string();
   if let Err(e) = conn
-    .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
+    .send_request_with_id(
+      1,
+      SERVICE_DAEMON,
+      "POST",
+      "/chat/subscribe",
+      sub_body.as_bytes(),
+    )
     .await
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
@@ -2237,7 +2347,9 @@ pub async fn resolve_approval_and_resume(
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
   }
   if !(200..300).contains(&status) {
-    return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {resp_val}"));
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Muse 审批提交返回 HTTP {status}: {resp_val}"
+    ));
   }
 
   let mut ignored_ids = HashSet::new();
@@ -2258,9 +2370,14 @@ mod tests {
       .finish();
     let decoded = pb_decode(&encoded).unwrap();
     assert_eq!(pb_get(&decoded, 1).unwrap().int, Some(42));
-    assert_eq!(pb_get(&decoded, 2).unwrap().bytes, Some(b"/chat/stream".as_slice()));
+    assert_eq!(
+      pb_get(&decoded, 2).unwrap().bytes,
+      Some(b"/chat/stream".as_slice())
+    );
     assert_eq!(pb_get(&decoded, 5).unwrap().int, Some(1));
-    assert!(snow::Builder::new(NOISE_PATTERN.parse().unwrap()).generate_keypair().is_ok());
+    assert!(snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+      .generate_keypair()
+      .is_ok());
 
     assert_eq!(
       resolve_noise_ws_url("https://us-east.metaaivm.com").as_str(),
@@ -2270,8 +2387,14 @@ mod tests {
       resolve_noise_ws_url("gw2.metaaivm.com:8443").as_str(),
       "wss://gw2.metaaivm.com:8443/v1/noise"
     );
-    assert_eq!(resolve_noise_ws_url("vm-123.internal").as_str(), DEFAULT_MUSE_NOISE_WS);
-    assert_eq!(resolve_noise_ws_url("10.0.0.5:8080").as_str(), DEFAULT_MUSE_NOISE_WS);
+    assert_eq!(
+      resolve_noise_ws_url("vm-123.internal").as_str(),
+      DEFAULT_MUSE_NOISE_WS
+    );
+    assert_eq!(
+      resolve_noise_ws_url("10.0.0.5:8080").as_str(),
+      DEFAULT_MUSE_NOISE_WS
+    );
     assert_eq!(resolve_noise_ws_url("").as_str(), DEFAULT_MUSE_NOISE_WS);
   }
 

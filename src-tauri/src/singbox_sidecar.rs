@@ -207,7 +207,13 @@ fn build_transport_object(
   }
 }
 
-fn make_node(protocol: &str, name: String, server: String, port: u16, outbound: Value) -> SubscriptionNode {
+fn make_node(
+  protocol: &str,
+  name: String,
+  server: String,
+  port: u16,
+  outbound: Value,
+) -> SubscriptionNode {
   let clean_name = if name.trim().is_empty() {
     format!("{server}:{port}")
   } else {
@@ -245,12 +251,7 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
   let alpn: Vec<String> = obj
     .get("alpn")
     .and_then(|v| v.as_array())
-    .map(|arr| {
-      arr
-        .iter()
-        .filter_map(val_as_str)
-        .collect::<Vec<_>>()
-    })
+    .map(|arr| arr.iter().filter_map(val_as_str).collect::<Vec<_>>())
     .unwrap_or_default();
 
   let net = obj.get("network").and_then(val_as_str);
@@ -338,7 +339,9 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
         .or_else(|| obj.get("sni"))
         .and_then(val_as_str);
       let reality = obj.get("reality-opts");
-      let r_pk = reality.and_then(|r| r.get("public-key")).and_then(val_as_str);
+      let r_pk = reality
+        .and_then(|r| r.get("public-key"))
+        .and_then(val_as_str);
       let r_sid = reality.and_then(|r| r.get("short-id")).and_then(val_as_str);
       let mut out = serde_json::Map::new();
       out.insert("type".to_string(), json!("vless"));
@@ -348,7 +351,15 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       if let Some(fl) = flow {
         out.insert("flow".to_string(), json!(fl));
       }
-      if let Some(tls) = build_tls_object(tls_enabled || r_pk.is_some(), sni, skip_cert, alpn, fp, r_pk, r_sid) {
+      if let Some(tls) = build_tls_object(
+        tls_enabled || r_pk.is_some(),
+        sni,
+        skip_cert,
+        alpn,
+        fp,
+        r_pk,
+        r_sid,
+      ) {
         out.insert("tls".to_string(), tls);
       }
       if let Some(tr) = transport {
@@ -399,7 +410,13 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       if let Some(tls) = build_tls_object(true, Some(sni), skip_cert, alpn, None, None, None) {
         out.insert("tls".to_string(), tls);
       }
-      Some(make_node("hysteria2", name, server, port, Value::Object(out)))
+      Some(make_node(
+        "hysteria2",
+        name,
+        server,
+        port,
+        Value::Object(out),
+      ))
     }
     "tuic" => {
       let uuid = obj.get("uuid").and_then(val_as_str)?;
@@ -585,7 +602,10 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         return None;
       }
       let flow = q.get("flow").cloned().filter(|s| !s.is_empty());
-      let sec = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+      let sec = q
+        .get("security")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
       let r_pk = q.get("pbk").cloned().filter(|s| !s.is_empty());
       let r_sid = q.get("sid").cloned().filter(|s| !s.is_empty());
       let tls_enabled = sec == "tls" || sec == "reality" || r_pk.is_some();
@@ -629,7 +649,15 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       out.insert("server".to_string(), json!(server));
       out.insert("server_port".to_string(), json!(port));
       out.insert("password".to_string(), json!(password));
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, fp, None, None) {
+      if let Some(tls) = build_tls_object(
+        true,
+        sni.or_else(|| Some(server.clone())),
+        insecure,
+        alpn,
+        fp,
+        None,
+        None,
+      ) {
         out.insert("tls".to_string(), tls);
       }
       if let Some(t) = tr {
@@ -655,10 +683,24 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         }
         out.insert("obfs".to_string(), Value::Object(o));
       }
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, None, None, None) {
+      if let Some(tls) = build_tls_object(
+        true,
+        sni.or_else(|| Some(server.clone())),
+        insecure,
+        alpn,
+        None,
+        None,
+        None,
+      ) {
         out.insert("tls".to_string(), tls);
       }
-      Some(make_node("hysteria2", name, server, port, Value::Object(out)))
+      Some(make_node(
+        "hysteria2",
+        name,
+        server,
+        port,
+        Value::Object(out),
+      ))
     }
     "tuic" => {
       let uuid = percent_decode(parsed.username());
@@ -680,7 +722,15 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         out.insert("password".to_string(), json!(password));
       }
       out.insert("congestion_control".to_string(), json!(cc));
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, None, None, None) {
+      if let Some(tls) = build_tls_object(
+        true,
+        sni.or_else(|| Some(server.clone())),
+        insecure,
+        alpn,
+        None,
+        None,
+        None,
+      ) {
         out.insert("tls".to_string(), tls);
       }
       Some(make_node("tuic", name, server, port, Value::Object(out)))
@@ -695,7 +745,11 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if !u.is_empty() {
         out.insert("username".to_string(), json!(u));
       }
-      if let Some(p) = parsed.password().map(percent_decode).filter(|s| !s.is_empty()) {
+      if let Some(p) = parsed
+        .password()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+      {
         out.insert("password".to_string(), json!(p));
       }
       Some(make_node("socks5", name, server, port, Value::Object(out)))
@@ -709,11 +763,23 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if !u.is_empty() {
         out.insert("username".to_string(), json!(u));
       }
-      if let Some(p) = parsed.password().map(percent_decode).filter(|s| !s.is_empty()) {
+      if let Some(p) = parsed
+        .password()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+      {
         out.insert("password".to_string(), json!(p));
       }
       if scheme == "https" {
-        if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, vec![], None, None, None) {
+        if let Some(tls) = build_tls_object(
+          true,
+          sni.or_else(|| Some(server.clone())),
+          insecure,
+          vec![],
+          None,
+          None,
+          None,
+        ) {
           out.insert("tls".to_string(), tls);
         }
       }
@@ -759,14 +825,22 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
           let Some(server) = ob.get("server").and_then(val_as_str) else {
             continue;
           };
-          let Some(port) = ob.get("server_port").and_then(val_as_u16).filter(|p| *p > 0) else {
+          let Some(port) = ob
+            .get("server_port")
+            .and_then(val_as_u16)
+            .filter(|p| *p > 0)
+          else {
             continue;
           };
           let name = ob
             .get("tag")
             .and_then(val_as_str)
             .unwrap_or_else(|| format!("{server}:{port}"));
-          let proto_label = if lower == "shadowsocks" { "ss" } else { lower.as_str() };
+          let proto_label = if lower == "shadowsocks" {
+            "ss"
+          } else {
+            lower.as_str()
+          };
           push_unique_node(
             &mut nodes,
             &mut seen_ids,
@@ -808,7 +882,10 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
   }
 
   if nodes.is_empty() {
-    return Err("未能从订阅内容中解析出支持的节点（支持 Clash YAML / Base64 URI / sing-box JSON）".to_string());
+    return Err(
+      "未能从订阅内容中解析出支持的节点（支持 Clash YAML / Base64 URI / sing-box JSON）"
+        .to_string(),
+    );
   }
   Ok(nodes)
 }
@@ -1049,7 +1126,10 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
   let is_virtual_item = |item: &Value| -> bool {
     let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
     let desc = item.get("Desc").and_then(|v| v.as_str()).unwrap_or("");
-    let is_virt = item.get("Virtual").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_virt = item
+      .get("Virtual")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
     is_virt || is_virtual_tun_iface(name) || is_virtual_tun_iface(desc)
   };
   let first = *items.first()?;
@@ -1060,8 +1140,16 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
     if is_virtual_item(item) {
       continue;
     }
-    let name = item.get("Name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    let gw = item.get("Gw").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let name = item
+      .get("Name")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
+    let gw = item
+      .get("Gw")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("");
     if name.is_empty() {
       continue;
     }
@@ -1488,7 +1576,10 @@ mod desktop_runtime {
       return Ok(PathBuf::from(exe_name));
     }
 
-    Err("未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs".to_string())
+    Err(
+      "未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs"
+        .to_string(),
+    )
   }
 
   fn which_in_path(bin: &str) -> Option<PathBuf> {
@@ -1552,7 +1643,10 @@ mod desktop_runtime {
         return Err(if detail.is_empty() {
           format!("sing-box 启动后异常退出 ({status})")
         } else {
-          format!("sing-box 启动失败: {}", detail.chars().take(240).collect::<String>())
+          format!(
+            "sing-box 启动失败: {}",
+            detail.chars().take(240).collect::<String>()
+          )
         });
       }
       if tokio::net::TcpStream::connect(&addr).await.is_ok() {
@@ -1828,8 +1922,7 @@ mod desktop_runtime {
     let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+    std::fs::write(&cfg_path, cfg_bytes).map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
 
     let mut child = spawn_singbox_process(&bin, &cfg_path)?;
     if let Err(err) = wait_port_ready(ports[0], &mut child).await {
@@ -1841,11 +1934,14 @@ mod desktop_runtime {
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
     for ((pid, node, _), port) in flat_items.iter().zip(pool_ports.iter()) {
       if let Ok(u) = Url::parse(&format!("http://127.0.0.1:{port}")) {
-        next_map.entry(pid.clone()).or_default().push(PoolLocalNode {
-          node_id: node.id.clone(),
-          name: node.name.clone(),
-          url: u,
-        });
+        next_map
+          .entry(pid.clone())
+          .or_default()
+          .push(PoolLocalNode {
+            node_id: node.id.clone(),
+            name: node.name.clone(),
+            url: u,
+          });
       }
     }
 
@@ -1961,10 +2057,7 @@ mod desktop_runtime {
     nodes: &[SubscriptionNode],
     bypass_tun: bool,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
-    let active: Vec<&SubscriptionNode> = nodes
-      .iter()
-      .filter(|n| n.enabled)
-      .collect();
+    let active: Vec<&SubscriptionNode> = nodes.iter().filter(|n| n.enabled).collect();
     if active.is_empty() {
       return Ok(Vec::new());
     }
@@ -1982,8 +2075,7 @@ mod desktop_runtime {
     let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入测速配置失败: {e}"))?;
+    std::fs::write(&cfg_path, cfg_bytes).map_err(|e| format!("写入测速配置失败: {e}"))?;
 
     let mut child = spawn_singbox_process(&bin, &cfg_path)?;
     if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
@@ -2023,16 +2115,17 @@ mod desktop_runtime {
             let status = resp.status();
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if status.is_success() {
-              if let Some(delay) = body.get("delay").and_then(|v| v.as_u64()).filter(|d| *d > 0) {
+              if let Some(delay) = body
+                .get("delay")
+                .and_then(|v| v.as_u64())
+                .filter(|d| *d > 0)
+              {
                 Ok((delay, format!("节点连通 · 延迟 {delay}ms{suffix}")))
               } else {
                 Err("测速未返回有效延迟".to_string())
               }
             } else {
-              let msg = body
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+              let msg = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
               if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
                 Err("节点连接超时".to_string())
               } else if !msg.is_empty() {
@@ -2192,7 +2285,10 @@ proxies:
         .status()
         .unwrap();
       let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for generated config");
+      assert!(
+        status.success(),
+        "sing-box check failed for generated config"
+      );
     }
   }
 
@@ -2265,7 +2361,8 @@ default            192.168.1.1        UGScIg                en0
 
   #[test]
   fn build_singbox_test_config_injects_bypass_interface_dns_and_clash_api() {
-    let nodes = parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
+    let nodes =
+      parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
     let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
     let cfg = build_singbox_test_config(&refs, 19879, Some("en7"));
     assert_eq!(cfg["route"]["default_interface"], json!("en7"));
@@ -2286,7 +2383,10 @@ default            192.168.1.1        UGScIg                en0
         .status()
         .unwrap();
       let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for test bypass config");
+      assert!(
+        status.success(),
+        "sing-box check failed for test bypass config"
+      );
     }
   }
 

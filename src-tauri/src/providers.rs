@@ -414,19 +414,23 @@ const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
 ];
 
 fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
-  if EMBEDDED_WIDGET_HOSTS.iter().any(|allowed| host_matches(host, allowed)) {
+  if EMBEDDED_WIDGET_HOSTS
+    .iter()
+    .any(|allowed| host_matches(host, allowed))
+  {
     return true;
   }
   (host.eq_ignore_ascii_case("www.google.com") || host.eq_ignore_ascii_case("google.com"))
     && url.path().starts_with("/recaptcha")
 }
 
-pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
+pub fn classify_top_level_url(
+  spec: &ProviderSpec,
+  url: &Url,
+  allow_blank: bool,
+) -> NavigationDecision {
   let raw = url.as_str();
-  if raw == "about:srcdoc"
-    || raw.starts_with("blob:https://")
-    || raw.starts_with("blob:null/")
-  {
+  if raw == "about:srcdoc" || raw.starts_with("blob:https://") || raw.starts_with("blob:null/") {
     return NavigationDecision::AllowBlank;
   }
   if allow_blank && raw == "about:blank" {

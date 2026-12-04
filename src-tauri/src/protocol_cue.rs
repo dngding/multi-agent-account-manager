@@ -7,9 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio_tungstenite::tungstenite::{
-  client::IntoClientRequest, http::HeaderValue, Message,
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use uuid::Uuid;
 
 const CUE_WEB_ORIGIN: &str = "https://cue.im";
@@ -86,9 +84,12 @@ pub fn extract_cue_token(cookie_header: &str) -> Option<String> {
     .or_else(|| extract_cookie_value(cookie_header, "session_id"))
 }
 
-pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&str>) -> Result<String, String> {
-  let parsed = url::Url::parse(callback_url.trim())
-    .map_err(|_| "Cue 回调地址格式无效".to_string())?;
+pub fn extract_cue_callback_token(
+  callback_url: &str,
+  expected_nonce: Option<&str>,
+) -> Result<String, String> {
+  let parsed =
+    url::Url::parse(callback_url.trim()).map_err(|_| "Cue 回调地址格式无效".to_string())?;
   if !matches!(parsed.scheme(), "cue" | "cuedev") {
     return Err("Cue 回调协议不匹配".to_string());
   }
@@ -293,14 +294,8 @@ async fn cue_rpc_post(
 
   let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
   if !status.is_success() {
-    let code = parsed
-      .get("code")
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    let msg = parsed
-      .get("message")
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
+    let code = parsed.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let msg = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
     if code == "unauthenticated" || code == "permission_denied" {
       return ProtocolOutcome::NeedsAuth(if msg.is_empty() {
         format!("Cue 认证失效 ({code})")
@@ -468,7 +463,11 @@ fn build_cue_quota(
           extra_subtext: None,
           extra_used_percent: None,
         };
-        return (Some(plan_value), if left_i <= 0 { Some(0) } else { None }, Some(detail));
+        return (
+          Some(plan_value),
+          if left_i <= 0 { Some(0) } else { None },
+          Some(detail),
+        );
       }
     }
     return (None, None, None);
@@ -526,11 +525,9 @@ fn build_cue_quota(
     } else {
       "周期积分".to_string()
     };
-    let extra_pool = total
-      .map(|t| (t - rem_daily).max(0.0))
-      .unwrap_or_else(|| {
-        (free.unwrap_or(0.0) + periodic.unwrap_or(0.0) + addon.unwrap_or(0.0)).max(0.0)
-      });
+    let extra_pool = total.map(|t| (t - rem_daily).max(0.0)).unwrap_or_else(|| {
+      (free.unwrap_or(0.0) + periodic.unwrap_or(0.0) + addon.unwrap_or(0.0)).max(0.0)
+    });
     let extra_i = extra_pool.round() as i64;
     let plan_value = if rem_i <= 0 {
       "已用尽（剩余 0）".to_string()
@@ -843,10 +840,18 @@ fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
   if let Some(arr) = ev.get("contents").and_then(|v| v.as_array()) {
     let mut parts = Vec::new();
     for item in arr {
-      if item.get("noRender").and_then(|v| v.as_bool()).unwrap_or(false) {
+      if item
+        .get("noRender")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+      {
         continue;
       }
-      if let Some(val) = item.get("value").or_else(|| item.get("text")).and_then(|v| v.as_str()) {
+      if let Some(val) = item
+        .get("value")
+        .or_else(|| item.get("text"))
+        .and_then(|v| v.as_str())
+      {
         let clean = val.trim();
         if !clean.is_empty() {
           parts.push(clean);
@@ -925,7 +930,11 @@ impl CueStreamAccumulator {
     }
   }
 
-  fn push_single_event(&mut self, ev: &serde_json::Map<String, Value>, top_id: Option<&str>) -> bool {
+  fn push_single_event(
+    &mut self,
+    ev: &serde_json::Map<String, Value>,
+    top_id: Option<&str>,
+  ) -> bool {
     let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let ev_ts = ev.get("timestamp").and_then(|v| v.as_u64());
     let awaiting_ack = self.expected_user_msg_id.is_some() && !self.user_msg_acked;
@@ -945,7 +954,10 @@ impl CueStreamAccumulator {
         if !delta_id.is_empty() && !self.seen_deltas.insert(delta_id.to_string()) {
           return false;
         }
-        let sender = ev.get("sender").and_then(|v| v.as_str()).unwrap_or("assistant");
+        let sender = ev
+          .get("sender")
+          .and_then(|v| v.as_str())
+          .unwrap_or("assistant");
         if sender != "assistant" {
           return false;
         }
@@ -992,9 +1004,18 @@ impl CueStreamAccumulator {
           return false;
         }
         self.record_event_id(ev, top_id);
-        if ev.get("noRender").and_then(|v| v.as_bool()).unwrap_or(false)
-          || ev.get("userCanceled").and_then(|v| v.as_bool()).unwrap_or(false)
-          || ev.get("fromSnapshot").and_then(|v| v.as_bool()).unwrap_or(false)
+        if ev
+          .get("noRender")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+          || ev
+            .get("userCanceled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+          || ev
+            .get("fromSnapshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
         {
           return false;
         }
@@ -1045,7 +1066,11 @@ impl CueStreamAccumulator {
           return false;
         }
         self.record_event_id(ev, top_id);
-        if ev.get("fromSnapshot").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if ev
+          .get("fromSnapshot")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+        {
           return false;
         }
         let st = ev.get("agentStatus").and_then(|v| v.as_str()).unwrap_or("");
@@ -1175,7 +1200,8 @@ pub(crate) fn parse_socketio_event_payload(text: &str) -> Option<(&str, Value)> 
   None
 }
 
-type CueWsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type CueWsStream =
+  tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub async fn convert_attachments_to_media(
   client: &reqwest::Client,
@@ -1269,11 +1295,11 @@ async fn open_cue_socketio_ws(
     headers.insert("User-Agent", HeaderValue::from_static(CUE_UA));
   }
 
-  let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await
-  {
-    Ok(s) => s,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}")),
-  };
+  let tcp_stream =
+    match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await {
+      Ok(s) => s,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}")),
+    };
 
   let (mut ws, _) = match tokio::time::timeout(
     Duration::from_secs(15),
@@ -1499,7 +1525,9 @@ pub async fn send_and_stream_reply_with_meta(
       }
       grace.saturating_duration_since(now)
     } else {
-      total_deadline.saturating_duration_since(now).min(Duration::from_secs(30))
+      total_deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_secs(30))
     };
 
     match tokio::time::timeout(step_timeout, ws.next()).await {
@@ -1630,8 +1658,14 @@ fn scan_session_view_node(
         } else {
           None
         };
-        let hidden = map.get("noRender").and_then(|v| v.as_bool()).unwrap_or(false)
-          || map.get("userCanceled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let hidden = map
+          .get("noRender")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+          || map
+            .get("userCanceled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let (Some(role_str), Some(id)) = (
           role,
           map
@@ -1669,7 +1703,15 @@ fn scan_session_view_node(
         }
       }
       for (k, v) in map {
-        if k == "turns" || k == "events" || k == "event" || k == "blocks" || k == "items" || k == "page" || k == "result" || k == "results" {
+        if k == "turns"
+          || k == "events"
+          || k == "event"
+          || k == "blocks"
+          || k == "items"
+          || k == "page"
+          || k == "result"
+          || k == "results"
+        {
           scan_session_view_node(v, msgs, latest_event_id, latest_ts, is_pending);
         }
       }
@@ -1682,7 +1724,13 @@ pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Opti
   let mut by_id: BTreeMap<String, CueRemoteMessage> = BTreeMap::new();
   let mut latest_event_id: Option<String> = None;
   let mut latest_ts: u64 = 0;
-  scan_session_view_node(root, &mut by_id, &mut latest_event_id, &mut latest_ts, false);
+  scan_session_view_node(
+    root,
+    &mut by_id,
+    &mut latest_event_id,
+    &mut latest_ts,
+    false,
+  );
   let mut list: Vec<CueRemoteMessage> = by_id.into_values().collect();
   list.sort_by(|a, b| {
     a.created_at_ms
@@ -1750,7 +1798,9 @@ pub async fn fetch_session_messages(
     }
   }
 
-  ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
+  ProtocolOutcome::FallbackWebView(
+    last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
+  )
 }
 
 #[allow(dead_code)]
@@ -1942,9 +1992,11 @@ mod tests {
       .unwrap(),
       "tok_xyz"
     );
-    assert!(
-      extract_cue_callback_token("cue://oauth/desktop-callback?token=tok_xyz&nonce=wrong", Some("n123")).is_err()
-    );
+    assert!(extract_cue_callback_token(
+      "cue://oauth/desktop-callback?token=tok_xyz&nonce=wrong",
+      Some("n123")
+    )
+    .is_err());
     assert_eq!(
       extract_cue_token_from_input("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def").as_deref(),
       Some("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def")

@@ -172,7 +172,10 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
   Ok(trimmed.to_string())
 }
 
-pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
+pub fn encrypt_sync_bundle(
+  payload: &SyncBundlePayload,
+  passphrase: &str,
+) -> Result<String, String> {
   let pass = validate_sync_passphrase(passphrase)?;
   let plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
 
@@ -207,7 +210,10 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
   serde_json::to_string(&env).map_err(|e| format!("生成加密包失败: {e}"))
 }
 
-pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBundlePayload, String> {
+pub fn decrypt_sync_bundle(
+  bundle_json: &str,
+  passphrase: &str,
+) -> Result<SyncBundlePayload, String> {
   let pass = validate_sync_passphrase(passphrase)?;
   let trimmed = bundle_json.trim();
   if trimmed.is_empty() {
@@ -216,8 +222,8 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
   if trimmed.len() > MAX_SYNC_BODY_BYTES {
     return Err("同步备份文件过大".to_string());
   }
-  let env: EncryptedSyncEnvelope =
-    serde_json::from_str(trimmed).map_err(|_| "同步备份格式无效，请确认使用 .maam 加密文件".to_string())?;
+  let env: EncryptedSyncEnvelope = serde_json::from_str(trimmed)
+    .map_err(|_| "同步备份格式无效，请确认使用 .maam 加密文件".to_string())?;
   if env.magic != SYNC_BUNDLE_MAGIC || env.version != SYNC_BUNDLE_VERSION {
     return Err("不支持的同步备份版本".to_string());
   }
@@ -271,8 +277,7 @@ pub fn derive_lan_token(port: u16, passphrase: &str) -> String {
 }
 
 pub fn render_qr_svg(content: &str) -> Result<String, String> {
-  let code =
-    QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
+  let code = QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
   Ok(
     code
       .render::<qr_svg::Color>()
@@ -296,16 +301,8 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
 fn is_virtual_iface_name(name: &str) -> bool {
   let lower = name.trim().to_ascii_lowercase();
   if lower == "lo"
-    || (lower.starts_with("lo")
-      && lower
-        .as_bytes()
-        .get(2)
-        .is_some_and(|b| b.is_ascii_digit()))
-    || (lower.starts_with("ap")
-      && lower
-        .as_bytes()
-        .get(2)
-        .is_some_and(|b| b.is_ascii_digit()))
+    || (lower.starts_with("lo") && lower.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
+    || (lower.starts_with("ap") && lower.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
   {
     return true;
   }
@@ -347,16 +344,9 @@ fn is_virtual_iface_name(name: &str) -> bool {
 
 fn score_lan_candidate(iface_name: &str, ip: Ipv4Addr) -> i32 {
   let lower = iface_name.trim().to_ascii_lowercase();
-  let mut score = if matches!(
-    lower.as_str(),
-    "en0" | "wlan0" | "wi-fi" | "wifi" | "wlan"
-  ) {
+  let mut score = if matches!(lower.as_str(), "en0" | "wlan0" | "wi-fi" | "wifi" | "wlan") {
     110
-  } else if (lower.starts_with("en")
-    && lower
-      .as_bytes()
-      .get(2)
-      .is_some_and(|b| b.is_ascii_digit()))
+  } else if (lower.starts_with("en") && lower.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
     || lower.starts_with("wlan")
     || lower.starts_with("eth")
     || lower.contains("wi-fi")
@@ -523,7 +513,10 @@ pub async fn spawn_lan_sync_server(
   let ip = detect_lan_ipv4()
     .ok_or_else(|| "未检测到可用的局域网 IPv4 地址，请确认设备已连接 Wi-Fi 或局域网".to_string())?;
   let address = format!("{ip}:{port}");
-  let sync_uri = format!("maam-sync://{address}#{}", percent_encode_component(&passphrase));
+  let sync_uri = format!(
+    "maam-sync://{address}#{}",
+    percent_encode_component(&passphrase)
+  );
   let qr_svg = render_qr_svg(&sync_uri)?;
   let expected_token = derive_lan_token(port, &passphrase);
   let expires_at_ms = now_ms() + ttl_secs.saturating_mul(1000);
@@ -728,7 +721,10 @@ fn sha256_hex(input: &[u8]) -> String {
   let mut hasher = Sha256::new();
   hasher.update(input);
   let digest = hasher.finalize();
-  digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+  digest
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect::<String>()
 }
 
 fn random_hex(len_bytes: usize) -> String {
@@ -830,7 +826,9 @@ pub fn parse_relay_target(
   };
 
   if !(24..=64).contains(&id_part.len())
-    || !id_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    || !id_part
+      .bytes()
+      .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
   {
     return Err("中转通道 ID 无效".to_string());
   }
@@ -871,7 +869,10 @@ pub fn parse_relay_target(
   })
 }
 
-pub fn decrypt_relay_drop(response_json: &str, key: &[u8; 32]) -> Result<SyncBundlePayload, String> {
+pub fn decrypt_relay_drop(
+  response_json: &str,
+  key: &[u8; 32],
+) -> Result<SyncBundlePayload, String> {
   let drop: RelayDropDownloadBody =
     serde_json::from_str(response_json.trim()).map_err(|_| "中转响应格式无效".to_string())?;
   let nonce_vec = URL_SAFE_NO_PAD
@@ -1054,7 +1055,11 @@ pub fn normalize_webdav_target(
     raw_file.trim_matches('/').to_string()
   };
   let parts: Vec<&str> = clean_filename.split('/').collect();
-  if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+  if parts.is_empty()
+    || parts
+      .iter()
+      .any(|p| p.is_empty() || *p == "." || *p == "..")
+  {
     return Err("WebDAV 同步文件名格式无效".to_string());
   }
   clean_filename = parts.join("/");
@@ -1092,7 +1097,10 @@ fn build_webdav_headers(
   let mut headers = HashMap::new();
   if !username.trim().is_empty() || !password.is_empty() {
     let creds = format!("{}:{}", username.trim(), password);
-    headers.insert("Authorization".to_string(), format!("Basic {}", B64.encode(creds)));
+    headers.insert(
+      "Authorization".to_string(),
+      format!("Basic {}", B64.encode(creds)),
+    );
   }
   if let Some(ct) = content_type {
     headers.insert("Content-Type".to_string(), ct.to_string());
@@ -1163,7 +1171,9 @@ pub async fn test_webdav_connection(
       let (opt_st, _) =
         webdav_http_request(app, "OPTIONS", &base_dir_url, headers.clone(), None).await?;
       if opt_st == 405 {
-        webdav_http_request(app, "HEAD", &base_dir_url, headers.clone(), None).await?.0
+        webdav_http_request(app, "HEAD", &base_dir_url, headers.clone(), None)
+          .await?
+          .0
       } else {
         opt_st
       }
@@ -1176,7 +1186,9 @@ pub async fn test_webdav_connection(
     let (opt_st, _) =
       webdav_http_request(app, "OPTIONS", &base_dir_url, headers.clone(), None).await?;
     if opt_st == 405 {
-      webdav_http_request(app, "HEAD", &base_dir_url, headers.clone(), None).await?.0
+      webdav_http_request(app, "HEAD", &base_dir_url, headers.clone(), None)
+        .await?
+        .0
     } else {
       opt_st
     }
@@ -1195,7 +1207,10 @@ pub async fn test_webdav_connection(
     return Err("WebDAV 认证失败，请检查账号或应用密码".to_string());
   }
   if head_status == 403 {
-    return Err("WebDAV 目标目录无访问权限（HTTP 403），如使用坚果云请指定子目录（例如 /dav/diehao/）".to_string());
+    return Err(
+      "WebDAV 目标目录无访问权限（HTTP 403），如使用坚果云请指定子目录（例如 /dav/diehao/）"
+        .to_string(),
+    );
   }
   let file_exists = (200..300).contains(&head_status);
   let message = if file_exists {
@@ -1222,8 +1237,14 @@ pub async fn upload_webdav_bundle(
   let (base_dir_url, clean_filename, full_url) = normalize_webdav_target(raw_url, raw_filename)?;
   let headers = build_webdav_headers(username, password, Some("application/json; charset=utf-8"));
   #[cfg_attr(target_os = "android", allow(unused_mut))]
-  let (mut status, _) =
-    webdav_http_request(app, "PUT", &full_url, headers.clone(), Some(encrypted_json.clone())).await?;
+  let (mut status, _) = webdav_http_request(
+    app,
+    "PUT",
+    &full_url,
+    headers.clone(),
+    Some(encrypted_json.clone()),
+  )
+  .await?;
   #[cfg(not(target_os = "android"))]
   if status == 409 || status == 404 {
     let mkcol_headers = build_webdav_headers(username, password, None);
