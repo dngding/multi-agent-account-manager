@@ -13958,6 +13958,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const timezone = currentModal.timezoneDraft.trim();
       currentModal.error = undefined;
       currentModal.gateError = null;
+      currentModal.gateSuccess = null;
       currentModal.saving = true;
       render();
       let saved = false;
@@ -14140,10 +14141,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                   : typeof remaining === "number"
                     ? `账号已原子重绑；仍有 ${remaining} 个受影响账号需要处理。`
                     : "账号已原子重绑；周更摘要刷新失败，暂不能确认基线。";
+              saved = true;
               if (wasAffected) {
                 keepOpen = true;
-              } else {
-                saved = true;
               }
             } else {
               saved = await callCommand("rename_account", {
