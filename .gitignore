@@ -20,5 +20,7 @@ src-tauri/plugins/account-session/ios/.build
 keystore.properties
 .wrangler/
 promo-video/
+acceptance-artifacts/
+acceptance-artifacts-*.html
 
 src-tauri/binaries
