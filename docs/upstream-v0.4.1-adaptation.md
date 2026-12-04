@@ -85,40 +85,39 @@ Proxy Gate 继续作为独立 sidecar：
 
 ## 6. CI 与产物
 
-最新已验证代码提交：`a66f645`。
+最新已验证代码提交：`3b3e57e`。
 
 Windows CI：
 
-- Run ID：`47350377297`
-- 地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47350377297>
+- Run ID：`47368151016`
+- 地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47368151016>
 - 状态：成功
-- 耗时：21 分 22 秒
-- 结果：TypeScript / Vite 构建、Windows Rust 单元测试、Proxy Gate 测试与 Release、
-  Tauri Windows NSIS 构建和 artifact 上传全部通过。
+- 耗时：4 分 42 秒
+- 结果：TypeScript / Vite 构建、代理池巡检测试、Windows Rust 单元测试、
+  Proxy Gate 测试与 Release、Tauri Windows NSIS 构建和 artifact 上传全部通过。
+- 唯一 annotation：第 9 步 `Check changed Rust formatting (advisory)` 返回 1；
+  该步骤不阻断后续 Rust 测试、Gate 构建和安装包构建。
 
 Artifact：
 
 - 名称：`windows-x64-nsis-acceptance`
-- ID：`15851625486`
-- 下载地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47350377297/artifacts/15851625486>
+- ID：`15858341657`
+- 大小：16.9 MB
+- 下载地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47368151016/artifacts/15858341657>
+- ZIP SHA-256：`97f5b8cca9b6fd398237780ba0ed0fb8969030a1d3210663d592f7e253130f01`
 
-| 文件 | 大小（字节） | SHA-256 |
-| --- | ---: | --- |
-| `windows-x64-nsis-acceptance.zip` | 17,712,376 | `44523bb6ec48ae9c7152e2f765806982014baa4448f5609384a51b8a66b6e253` |
-| `proxy-gate.exe` | 2,946,048 | `26c6e02c6269d7cce68126d53d606539594e3a05341445ef2f19cbcdb3f27a5d` |
-| `multi-agent-account-manager.exe` | 30,511,616 | `a4cfae0b1b6c3fe758baaef2133e27a45d99bf0746672a145623c8535c58e2ce` |
-| `叠号_0.4.1_x64-setup.exe` | 6,605,052 | `5ad3998fb26df0088691d19754b798227167aeae8618fae40735351c32ba239c` |
-
-压缩包哈希与 GitHub artifact digest 一致，压缩包内三个文件的哈希已在下载后重新计算。
-这些验收产物只保存在本地 `acceptance-artifacts/`，不提交到源码仓库。
+ZIP SHA-256 与 GitHub artifact digest 一致。该次构建仅在 CI 中生成，尚未下载并复算
+压缩包内二进制哈希；旧提交的二进制哈希不再适用于此版本。源码仓库不提交验收产物。
 
 CI 成功只证明构建、单元测试和打包通过。2026-12-04 已在 Windows 隔离环路环境使用
-CI 产物完成代理上游断线验收：初始 CONNECT 为 200，停止上游后健康状态变为
+前一版 CI 产物完成代理上游断线验收：初始 CONNECT 为 200，停止上游后健康状态变为
 `unavailable`、新 CONNECT 返回 503、旧隧道关闭且 Gate 保持运行，没有直连回退。
 记录见 `proxy-gate/docs/windows-acceptance-2026-12-04.md`。
 
-账号管理 UI 向导与事务、真实机场订阅周更、生产指纹漂移、逐号重绑、重绑响应中断对账、
-更新备份恢复和登录态 Muse 场景仍需独立实机验收。
+本版自动周更巡检已经通过 TypeScript 测试和 Windows CI；打包后的 Toast、关闭同一
+revision 后不复发、focus throttle 和点击入口仍需在真实 Windows UI 中验收。账号管理
+向导与事务、真实机场订阅周更、生产指纹漂移、逐号重绑、重绑响应中断对账、更新备份
+恢复和登录态 Muse 场景同样仍需独立实机验收。
 
 ## 7. 实机验收矩阵
 

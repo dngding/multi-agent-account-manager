@@ -63,6 +63,8 @@ any such service.
 The following still require a separate, explicitly scoped acceptance run:
 
 - the account-manager UI wizard and account transaction flow;
+- the automatic weekly pool toast, dismissal identity, and focus throttle in the
+  packaged Windows UI;
 - a real airport subscription and its weekly Sunday update;
 - per-account rebind after production fingerprint drift;
 - interrupted rebind reconciliation;
