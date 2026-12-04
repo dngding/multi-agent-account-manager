@@ -58,12 +58,13 @@ fn normalized_loopback_http_endpoint(raw: &str) -> Option<String> {
   {
     return None;
   }
-  let host = parsed.host_str()?;
   let port = parsed.port()?;
-  if host.contains(':') {
-    Some(format!("http://[{host}]:{port}"))
-  } else {
-    Some(format!("http://{host}:{port}"))
+  match parsed.host()? {
+    url::Host::Ipv4(host) if host == Ipv4Addr::LOCALHOST => {
+      Some(format!("http://{host}:{port}"))
+    }
+    url::Host::Ipv6(host) if host.is_loopback() => Some(format!("http://[{host}]:{port}")),
+    _ => None,
   }
 }
 

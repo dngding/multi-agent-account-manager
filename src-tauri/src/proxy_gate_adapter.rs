@@ -3713,10 +3713,14 @@ fn is_gate_endpoint(raw: Option<&str>, port_start: u16, port_end: u16) -> bool {
 
 fn gate_endpoint_port(raw: Option<&str>) -> Option<u16> {
   let url = url::Url::parse(raw?.trim()).ok()?;
-  if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "::1")) {
+  if url.scheme() != "http" {
     return None;
   }
-  url.port()
+  match url.host()? {
+    url::Host::Ipv4(host) if host == Ipv4Addr::LOCALHOST => url.port(),
+    url::Host::Ipv6(host) if host.is_loopback() => url.port(),
+    _ => None,
+  }
 }
 
 fn gate_endpoint(host: &str, port: u16) -> String {
