@@ -64,10 +64,12 @@ fn is_proxy_gate_endpoint(raw: Option<&str>) -> bool {
   let Some(raw) = raw else {
     return false;
   };
-  normalized_loopback_http_endpoint(raw)
-    .and_then(|endpoint| endpoint.rsplit_once(':'))
-    .and_then(|(_, port)| port.parse::<u16>().ok())
-    .is_some_and(|port| (19100..=19199).contains(&port))
+  normalized_loopback_http_endpoint(raw).is_some_and(|endpoint| {
+    endpoint
+      .rsplit_once(':')
+      .and_then(|(_, port)| port.parse::<u16>().ok())
+      .is_some_and(|port| (19100..=19199).contains(&port))
+  })
 }
 
 fn proxy_gate_assignment_matches(
