@@ -10210,6 +10210,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
+  const openAccountSettings = async (acc: AccountRecord) => {
+    const nextModal: AccountModal = {
+      kind: "rename",
+      account: acc,
+      draft: acc.autoAlias ? "" : acc.alias,
+      proxyDraft: acc.proxyUrl ?? "",
+      proxyPoolIdDraft: acc.proxyPoolId ?? "",
+      proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+      timezoneDraft: acc.timezone ?? "",
+      cookieDraft: "",
+      lightweightChat: Boolean(acc.lightweightChat),
+      gateExpanded: isProxyGateEndpoint(acc.proxyUrl),
+      gateSnapshot: null,
+      gateProbe: null,
+      gateSelectedEntryId: undefined,
+      gateSearch: "",
+      gateLoading: false,
+      gateError: null,
+    };
+    await setModal(nextModal);
+    if (nextModal.gateExpanded) {
+      await loadProxyGateForModal(nextModal);
+    }
+  };
+
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
@@ -13920,6 +13945,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-proxy-pool-account-id]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const accountId = button.dataset.proxyPoolAccountId;
+      if (!accountId) return;
+      const separator = accountId.indexOf(":");
+      const providerId = separator < 0 ? "" : accountId.slice(0, separator);
+      const uuid = separator < 0 ? accountId : accountId.slice(separator + 1);
+      const acc = state.accounts.find(
+        (account) => account.providerId === providerId && account.uuid === uuid
+      );
+      if (acc) await openAccountSettings(acc);
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-lightweight-uuid]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -14178,6 +14218,69 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.proxyDraft = "";
       }
       render();
+    }
+  });
+
+  document.querySelector("#proxy-gate-diagnose")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gateDiagnosing
+    ) {
+      return;
+    }
+    currentModal.gateDiagnosing = true;
+    currentModal.gateDiagnostics = null;
+    currentModal.gateDiagnosticsError = null;
+    currentModal.gatePoolDiff = null;
+    currentModal.gatePoolDiffError = null;
+    render();
+    try {
+      const [diagnosticsResult, poolDiffResult] = await Promise.allSettled([
+        invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+        invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+      ]);
+      if (modal !== currentModal) return;
+      if (diagnosticsResult.status === "fulfilled") {
+        currentModal.gateDiagnostics = diagnosticsResult.value;
+      } else {
+        currentModal.gateDiagnosticsError = String(diagnosticsResult.reason);
+      }
+      if (poolDiffResult.status === "fulfilled") {
+        currentModal.gatePoolDiff = poolDiffResult.value;
+      } else {
+        currentModal.gatePoolDiffError = String(poolDiffResult.reason);
+      }
+    } finally {
+      currentModal.gateDiagnosing = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelector("#proxy-pool-confirm-baseline")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gatePoolConfirming
+    ) {
+      return;
+    }
+    const revision = currentModal.gatePoolDiff?.currentRevision;
+    if (!currentModal.gatePoolDiff?.canConfirmRevision || !revision) return;
+    currentModal.gatePoolConfirming = true;
+    currentModal.gatePoolDiffError = null;
+    render();
+    try {
+      const diff = await invoke<ProxyPoolRevisionDiff>(
+        "confirm_proxy_pool_revision",
+        { revision }
+      );
+      if (modal === currentModal) currentModal.gatePoolDiff = diff;
+    } catch (error) {
+      if (modal === currentModal) currentModal.gatePoolDiffError = String(error);
+    } finally {
+      currentModal.gatePoolConfirming = false;
+      if (modal === currentModal) render();
     }
   });
 
@@ -15201,6 +15304,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.saving = true;
       render();
       let saved = false;
+      let keepOpen = false;
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
         if (currentModal.kind === "add") {
@@ -15303,30 +15407,92 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               if (refreshed) currentModal.account = refreshed;
               saved = true;
             } else if (
-              !assignment.bindingValid ||
+              proxyGateAccountNeedsRebind(currentModal, assignment) ||
               assignment.entryId !== entryId ||
               assignment.fingerprint !== targetEntry.fingerprint
             ) {
+              const wasAffected = Boolean(
+                currentModal.gatePoolDiff?.affectedAccountIds.includes(
+                  proxyGateProviderAccountId(
+                    currentModal.account.providerId,
+                    currentModal.account.uuid
+                  )
+                )
+              );
+              const poolSourcePath = currentModal.gatePoolDiff?.sourcePath;
+              const poolRevision = currentModal.gatePoolDiff?.currentRevision;
+              if (!poolSourcePath || !poolRevision) {
+                currentModal.gateError =
+                  "无法读取当前代理池来源或 revision，已拒绝重绑；请先运行诊断并重新检测。";
+                return;
+              }
               const gate = await invoke<ProxyGateSnapshot>(
-                "assign_proxy_gate_account",
+                "rebind_proxy_gate_account",
                 {
                   providerId: currentModal.account.providerId,
                   uuid: currentModal.account.uuid,
                   accountAlias: alias,
                   timezone,
                   entryId,
+                  expectedPoolSourcePath: poolSourcePath,
+                  expectedPoolRevision: poolRevision,
+                  expectedEntryId: assignment.entryId,
+                  expectedFingerprint: assignment.fingerprint,
+                  expectedPort: assignment.port,
+                  expectedEndpoint: assignment.endpoint,
+                  expectedTargetFingerprint: targetEntry.fingerprint,
                 }
               );
-              const manager = await invoke<ManagerSnapshot>("get_manager_state");
               currentModal.gateSnapshot = gate;
-              snapshot = manager;
-              const refreshed = manager.accounts.find(
-                (account) =>
-                  account.providerId === currentModal.account.providerId &&
-                  account.uuid === currentModal.account.uuid
-              );
-              if (refreshed) currentModal.account = refreshed;
-              saved = true;
+              const [managerResult, probeResult, diffResult, diagnosticsResult] =
+                await Promise.allSettled([
+                  invoke<ManagerSnapshot>("get_manager_state"),
+                  invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
+                  invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+                  invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+                ]);
+              if (managerResult.status === "fulfilled") {
+                snapshot = managerResult.value;
+                const refreshed = snapshot.accounts.find(
+                  (account) =>
+                    account.providerId === currentModal.account.providerId &&
+                    account.uuid === currentModal.account.uuid
+                );
+                if (refreshed) currentModal.account = refreshed;
+              }
+              if (probeResult.status === "fulfilled") {
+                currentModal.gateProbe = probeResult.value;
+              } else {
+                currentModal.gateProbe = null;
+              }
+              currentModal.gatePoolDiff =
+                diffResult.status === "fulfilled" ? diffResult.value : null;
+              currentModal.gateDiagnostics =
+                diagnosticsResult.status === "fulfilled"
+                  ? diagnosticsResult.value
+                  : null;
+              currentModal.gateDiagnosticsError =
+                diagnosticsResult.status === "rejected"
+                  ? String(diagnosticsResult.reason)
+                  : null;
+              currentModal.gatePoolDiffError =
+                diffResult.status === "rejected"
+                  ? String(diffResult.reason)
+                  : null;
+              currentModal.gateSelectedEntryId = entryId;
+              currentModal.gateError = null;
+              const remaining = currentModal.gatePoolDiff?.affectedAccountIds.length;
+              currentModal.gateSuccess =
+                remaining === 0
+                  ? "账号已原子重绑，当前周更受影响账号已全部处理；请核对摘要后记录为已核对。"
+                  : typeof remaining === "number"
+                    ? `账号已原子重绑；仍有 ${remaining} 个受影响账号需要处理。`
+                    : "账号已原子重绑；周更摘要刷新失败，暂不能确认基线。";
+              if (wasAffected) {
+                keepOpen = true;
+              } else {
+                saved = true;
+              }
             } else {
               saved = await callCommand("rename_account", {
                 providerId: currentModal.account.providerId,
@@ -15425,11 +15591,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.error = String(err);
       } finally {
         currentModal.saving = false;
-        if (modal === currentModal && !saved) {
+        if (modal === currentModal && (!saved || keepOpen)) {
           render();
         }
       }
-      if (saved && modal === currentModal) {
+      if (saved && !keepOpen && modal === currentModal) {
         await setModal({ kind: "none" });
       }
     } else if (currentModal.kind === "settings") {
