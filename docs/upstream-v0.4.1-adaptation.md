@@ -106,8 +106,15 @@ Artifact：
 - 下载地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47368151016/artifacts/15858341657>
 - ZIP SHA-256：`97f5b8cca9b6fd398237780ba0ed0fb8969030a1d3210663d592f7e253130f01`
 
-ZIP SHA-256 与 GitHub artifact digest 一致。该次构建仅在 CI 中生成，尚未下载并复算
-压缩包内二进制哈希；旧提交的二进制哈希不再适用于此版本。源码仓库不提交验收产物。
+| 文件 | 大小（字节） | SHA-256 |
+| --- | ---: | --- |
+| `windows-x64-nsis-acceptance.zip` | 17,705,837 | `97f5b8cca9b6fd398237780ba0ed0fb8969030a1d3210663d592f7e253130f01` |
+| `proxy-gate.exe` | 2,946,048 | `b24132b5b3593e19c3d182a9bc40b656e3ef62228e1dd0906ef37eb30f69ed16` |
+| `multi-agent-account-manager.exe` | 30,513,152 | `f8169c4c7a65f35c86665e4b1a726ecd2ca89a23cab14b7dc39be5630a39149a` |
+| `叠号_0.4.1_x64-setup.exe` | 6,598,708 | `ebc6cbc87fb189a5cfb9cdd12adee6a570642084f4743d01a77ff5d6c44cc1ae` |
+
+ZIP SHA-256 与 GitHub artifact digest 一致，压缩包内三个文件已重新计算 SHA-256。
+这些验收产物只保存在本地 `acceptance-artifacts/`，不提交到源码仓库。
 
 CI 成功只证明构建、单元测试和打包通过。2026-12-04 已在 Windows 隔离环路环境使用
 前一版 CI 产物完成代理上游断线验收：初始 CONNECT 为 200，停止上游后健康状态变为
