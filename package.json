@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:proxy-pool-watch": "node scripts/test-proxy-pool-watch.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

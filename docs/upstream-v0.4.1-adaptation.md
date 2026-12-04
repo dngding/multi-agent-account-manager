@@ -47,6 +47,7 @@ Proxy Gate 继续作为独立 sidecar：
 - [x] 更新前备份、校验、跨文件恢复和待恢复计划
 - [x] TypeScript、Windows Rust、Proxy Gate、Release 和 NSIS 的 Windows CI
 - [x] Windows Gate 代理上游断线后的 health=unavailable、新连接 503 和旧连接关闭
+- [x] 启动、重新聚焦和最长每 6 小时的代理池周更自动巡检与持久提醒
 
 ## 4. 关键入口
 

@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tHtml } from "./i18n";
+import {
+  PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY,
+  PROXY_POOL_WATCH_INTERVAL_MS,
+  buildProxyPoolWatchNotice,
+  proxyPoolWatchIsDue,
+  type ProxyPoolWatchNotice,
+} from "./proxy-pool-watch";
 import "./styles.css";
 import type {
   AccountKey,
@@ -554,6 +561,117 @@ function proxyPoolAccountLabel(accountId: string): string {
   );
   const alias = account?.alias?.trim() || uuid.slice(0, 8);
   return providerId ? `${alias}（${providerId}）` : alias;
+}
+
+function loadProxyPoolWatchDismissedKey(): string {
+  try {
+    return localStorage.getItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveProxyPoolWatchDismissedKey(value: string): void {
+  proxyPoolWatchDismissedKey = value;
+  try {
+    if (value) {
+      localStorage.setItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY, value);
+    } else {
+      localStorage.removeItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY);
+    }
+  } catch {
+    // Keep the in-memory dismissal when storage is unavailable.
+  }
+}
+
+function proxyGateAccountIds(state: ManagerSnapshot | null = snapshot): string[] {
+  return (state?.accounts ?? [])
+    .filter((account) => isProxyGateEndpoint(account.proxyUrl))
+    .map((account) => proxyGateProviderAccountId(account.providerId, account.uuid));
+}
+
+function currentProxyPoolWatchNotice(): ProxyPoolWatchNotice | null {
+  return buildProxyPoolWatchNotice(
+    proxyPoolWatchDiff,
+    proxyPoolWatchError,
+    proxyGateAccountIds()
+  );
+}
+
+function acceptProxyPoolWatchResult(
+  diff: ProxyPoolRevisionDiff | null,
+  error: string | null = null
+): void {
+  proxyPoolWatchRequestSeq += 1;
+  proxyPoolWatchDiff = diff;
+  proxyPoolWatchError = error;
+  proxyPoolWatchLastCheckedAtMs = Date.now();
+  proxyPoolWatchChecking = false;
+}
+
+function renderProxyPoolWatchToast(): string {
+  const notice = currentProxyPoolWatchNotice();
+  if (!notice || notice.key === proxyPoolWatchDismissedKey) return "";
+  const action = notice.actionAccountId
+    ? `<button class="proxy-pool-watch-action" data-proxy-pool-account-id="${escapeHtml(notice.actionAccountId)}" type="button">${escapeHtml(notice.actionLabel)}</button>`
+    : "";
+  return `<div id="proxy-pool-watch-toast" class="proxy-pool-watch-toast ${notice.severity}" role="${notice.severity === "error" ? "alert" : "status"}" aria-live="polite">
+    <div class="proxy-pool-watch-copy">
+      <div class="proxy-pool-watch-title">${escapeHtml(notice.title)}</div>
+      <div class="proxy-pool-watch-message">${escapeHtml(notice.message)}</div>
+      <div class="proxy-pool-watch-actions">
+        ${action}
+        <button id="proxy-pool-watch-refresh" class="proxy-pool-watch-refresh" type="button" ${proxyPoolWatchChecking ? "disabled" : ""}>${proxyPoolWatchChecking ? "复查中…" : "立即复查"}</button>
+      </div>
+    </div>
+    <button id="proxy-pool-watch-dismiss" class="proxy-pool-watch-close" type="button" title="本次不再提醒" aria-label="本次不再提醒">×</button>
+  </div>`;
+}
+
+async function checkProxyPoolWatch(force = false): Promise<void> {
+  if (!snapshot || snapshot.platform !== "windows") return;
+  if (modal.kind !== "none") return;
+  const gateAccountIds = proxyGateAccountIds(snapshot);
+  if (gateAccountIds.length === 0) {
+    proxyPoolWatchRequestSeq += 1;
+    proxyPoolWatchChecking = false;
+    proxyPoolWatchDiff = null;
+    proxyPoolWatchError = null;
+    return;
+  }
+  if (!force && !proxyPoolWatchIsDue(proxyPoolWatchLastCheckedAtMs, Date.now())) {
+    return;
+  }
+  if (proxyPoolWatchInFlight) return proxyPoolWatchInFlight;
+
+  const requestSeq = ++proxyPoolWatchRequestSeq;
+  proxyPoolWatchChecking = true;
+  if (modal.kind === "none") rerenderPreservingScroll();
+  const job = (async () => {
+    let nextDiff: ProxyPoolRevisionDiff | null = proxyPoolWatchDiff;
+    let nextError: string | null = null;
+    try {
+      nextDiff = await invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff");
+    } catch (error) {
+      nextError = String(error);
+    } finally {
+      if (requestSeq === proxyPoolWatchRequestSeq) {
+        proxyPoolWatchDiff = nextDiff;
+        proxyPoolWatchError = nextError;
+        proxyPoolWatchLastCheckedAtMs = Date.now();
+        proxyPoolWatchChecking = false;
+        if (modal.kind === "none") rerenderPreservingScroll();
+      }
+    }
+  })();
+  proxyPoolWatchInFlight = job;
+  try {
+    await job;
+  } finally {
+    if (proxyPoolWatchInFlight === job) {
+      proxyPoolWatchInFlight = null;
+    }
+  }
 }
 
 function renderProxyPoolDiff(
@@ -1519,6 +1637,13 @@ systemDarkQuery.addEventListener("change", () => {
 
 let snapshot: ManagerSnapshot | null = null;
 let modal: ModalMode = { kind: "none" };
+let proxyPoolWatchDiff: ProxyPoolRevisionDiff | null = null;
+let proxyPoolWatchError: string | null = null;
+let proxyPoolWatchChecking = false;
+let proxyPoolWatchLastCheckedAtMs = 0;
+let proxyPoolWatchInFlight: Promise<void> | null = null;
+let proxyPoolWatchRequestSeq = 0;
+let proxyPoolWatchDismissedKey = loadProxyPoolWatchDismissedKey();
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
@@ -4944,8 +5069,13 @@ async function loadProxyGateForModal(currentModal: AccountModal): Promise<void> 
     }
     if (poolDiffResult.status === "fulfilled") {
       currentModal.gatePoolDiff = poolDiffResult.value;
+      acceptProxyPoolWatchResult(poolDiffResult.value);
     } else {
       currentModal.gatePoolDiffError = String(poolDiffResult.reason);
+      acceptProxyPoolWatchResult(
+        proxyPoolWatchDiff,
+        currentModal.gatePoolDiffError
+      );
     }
     const gate = currentModal.gateSnapshot;
     const probe = currentModal.gateProbe;
@@ -10019,6 +10149,7 @@ function render(): void {
         <div class="mobile-shell wx-mobile">
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderProxyPoolWatchToast()}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -10048,6 +10179,7 @@ function render(): void {
             </button>
           </nav>
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderProxyPoolWatchToast()}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -10061,6 +10193,7 @@ function render(): void {
         ${renderDesktopMiddleColumn(snapshot, provider)}
         ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
         ${renderDesktopNoticeToast(snapshot)}
+        ${renderProxyPoolWatchToast()}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
       </div>
@@ -13748,6 +13881,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     dismissDesktopNoticeNow();
   });
 
+  document.querySelector("#proxy-pool-watch-dismiss")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const notice = currentProxyPoolWatchNotice();
+    if (!notice) return;
+    saveProxyPoolWatchDismissedKey(notice.key);
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#proxy-pool-watch-refresh")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void checkProxyPoolWatch(true);
+  });
+
   const topToastEl = document.querySelector("#wx-top-toast");
   if (topToastEl) {
     topToastEl.addEventListener("mouseenter", () => {
@@ -14248,8 +14394,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       if (poolDiffResult.status === "fulfilled") {
         currentModal.gatePoolDiff = poolDiffResult.value;
+        acceptProxyPoolWatchResult(poolDiffResult.value);
       } else {
         currentModal.gatePoolDiffError = String(poolDiffResult.reason);
+        acceptProxyPoolWatchResult(
+          proxyPoolWatchDiff,
+          currentModal.gatePoolDiffError
+        );
       }
     } finally {
       currentModal.gateDiagnosing = false;
@@ -14275,9 +14426,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         "confirm_proxy_pool_revision",
         { revision }
       );
-      if (modal === currentModal) currentModal.gatePoolDiff = diff;
+      if (modal === currentModal) {
+        currentModal.gatePoolDiff = diff;
+        acceptProxyPoolWatchResult(diff);
+      }
     } catch (error) {
-      if (modal === currentModal) currentModal.gatePoolDiffError = String(error);
+      if (modal === currentModal) {
+        currentModal.gatePoolDiffError = String(error);
+        acceptProxyPoolWatchResult(
+          currentModal.gatePoolDiff,
+          currentModal.gatePoolDiffError
+        );
+      }
     } finally {
       currentModal.gatePoolConfirming = false;
       if (modal === currentModal) render();
@@ -15468,6 +15628,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               }
               currentModal.gatePoolDiff =
                 diffResult.status === "fulfilled" ? diffResult.value : null;
+              acceptProxyPoolWatchResult(
+                diffResult.status === "fulfilled"
+                  ? currentModal.gatePoolDiff
+                  : proxyPoolWatchDiff,
+                diffResult.status === "rejected"
+                  ? String(diffResult.reason)
+                  : null
+              );
               currentModal.gateDiagnostics =
                 diagnosticsResult.status === "fulfilled"
                   ? diagnosticsResult.value
@@ -16485,6 +16653,12 @@ async function bootstrap(): Promise<void> {
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
+  window.setTimeout(() => {
+    void checkProxyPoolWatch(true);
+  }, 1500);
+  window.setInterval(() => {
+    void checkProxyPoolWatch(true);
+  }, PROXY_POOL_WATCH_INTERVAL_MS);
   setTimeout(() => {
     void runCheckForUpdates(true);
   }, 3000);
@@ -16495,6 +16669,7 @@ async function bootstrap(): Promise<void> {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
+    void checkProxyPoolWatch();
     void maybeAutoCheckForUpdates();
   });
   window.addEventListener("blur", () => {
@@ -16534,6 +16709,7 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("online", () => {
+    void checkProxyPoolWatch();
     void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
@@ -16541,6 +16717,7 @@ async function bootstrap(): Promise<void> {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
+      void checkProxyPoolWatch();
       void maybeAutoCheckForUpdates();
     }
   });
