@@ -1292,7 +1292,7 @@ listeners:
         };
         config.save(&config_path).unwrap();
 
-        let gateway = Gateway::start(config_path).await.unwrap();
+        let gateway = Gateway::start(config_path.clone()).await.unwrap();
         let first = gateway
             .assign(
                 "account-a".to_string(),
