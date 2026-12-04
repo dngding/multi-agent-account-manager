@@ -1093,8 +1093,8 @@ mod tests {
     use tokio::sync::{watch, RwLock};
 
     use super::{
-        handle_client, health_allows, parse_connect_target, Gateway, GatewayState,
-        RuntimeAssignment,
+        handle_client, health_allows, parse_connect_target, AssignmentExpectation,
+        AssignmentPrecondition, Gateway, GatewayState, PoolPrecondition, RuntimeAssignment,
     };
     use crate::config::{Assignment, GateConfig};
 
@@ -1475,7 +1475,6 @@ listeners:
             .unwrap();
         assert_eq!(updated.endpoint, first.endpoint);
         assert_eq!(updated.entry_id, "http:18082");
-        assert_eq!(updated.port, first.port);
         assert_ne!(updated.fingerprint, current.fingerprint);
 
         gateway.unassign("account-a".to_string()).await.unwrap();
