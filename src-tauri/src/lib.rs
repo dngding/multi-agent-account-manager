@@ -51,7 +51,6 @@ struct TrayItems {
 fn normalized_loopback_http_endpoint(raw: &str) -> Option<String> {
   let parsed = url::Url::parse(raw.trim()).ok()?;
   if parsed.scheme() != "http"
-    || !matches!(parsed.host_str(), Some("127.0.0.1" | "::1"))
     || !matches!(parsed.path(), "" | "/")
     || parsed.query().is_some()
     || parsed.fragment().is_some()
@@ -60,7 +59,7 @@ fn normalized_loopback_http_endpoint(raw: &str) -> Option<String> {
   }
   let port = parsed.port()?;
   match parsed.host()? {
-    url::Host::Ipv4(host) if host == Ipv4Addr::LOCALHOST => {
+    url::Host::Ipv4(host) if host == std::net::Ipv4Addr::LOCALHOST => {
       Some(format!("http://{host}:{port}"))
     }
     url::Host::Ipv6(host) if host.is_loopback() => Some(format!("http://[{host}]:{port}")),

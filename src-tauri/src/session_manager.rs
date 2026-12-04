@@ -6576,7 +6576,7 @@ impl SessionManager {
     };
 
     let (created_key, profile_dir) = {
-      let mut locked = self.inner.lock().await;
+      let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再新增账号".to_string());
       }
@@ -24110,7 +24110,7 @@ impl SessionManager {
 
     eprintln!("[smoke] found {} authenticated targets", targets.len());
     for (pid, uuid, alias, tz, proxy, entry_url) in targets {
-      let Ok(url) = Url::parse(&entry_url) else {
+      let Ok(_url) = Url::parse(&entry_url) else {
         continue;
       };
       let cookie_header = {
@@ -24119,7 +24119,7 @@ impl SessionManager {
           let Ok(u) = Uuid::parse_str(&uuid) else {
             continue;
           };
-          platform::read_macos_cookies_for_url(app, u, url)
+          platform::read_macos_cookies_for_url(app, u, _url)
             .await
             .map(|(h, _)| h)
             .unwrap_or_default()
