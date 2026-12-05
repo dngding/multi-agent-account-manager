@@ -165,6 +165,8 @@ listeners:
 
     $parsedConfig = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json
     $parsedConfig.healthIntervalSeconds = 1
+    $parsedConfig.portStart = $GatePort
+    $parsedConfig.portEnd = $GatePort
     Write-Utf8NoBom -Path $config -Content ($parsedConfig | ConvertTo-Json -Depth 8)
 
     & $exePath --config $config assign smoke-user "socks5:$MockPort" | Out-Null

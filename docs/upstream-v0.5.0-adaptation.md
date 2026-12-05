@@ -45,7 +45,7 @@ Proxy Gate 继续作为独立 sidecar：
 - [x] 受影响账号重绑后保持弹窗，避免未处理的编辑丢失
 - [x] 诊断 Gate、控制面、代理池、绑定、孤立绑定和端口关系
 - [x] 更新前备份、校验、跨文件恢复和待恢复计划
-- [ ] TypeScript、Windows Rust、Proxy Gate、Release 和 NSIS 的 v0.5.0 Windows CI
+- [x] TypeScript、Windows Rust、Proxy Gate、Release 和 NSIS 的 v0.5.0 Windows CI
 - [x] Windows Gate 代理上游断线后的 health=unavailable、新连接 503 和旧连接关闭
 - [x] 启动、重新聚焦和最长每 6 小时的代理池周更自动巡检与持久提醒
 
@@ -92,13 +92,41 @@ Proxy Gate 继续作为独立 sidecar：
 - `npm run build`
 - `npm run test:proxy-pool-watch`
 
-`v0.5.0` Windows CI 仍待推送后触发，必须通过 TypeScript、Windows Rust 单元测试、
-Proxy Gate、Release、Tauri NSIS 构建与 artifact 上传后才可标记为已验证。
+Windows CI：
 
-Gate 代理上游断线验收继续沿用 v0.4.1 产物证据，见
-`proxy-gate/docs/windows-acceptance-2026-12-04.md`；该证据不能替代 v0.5.0 打包产物
-验收。账号管理 UI 向导与事务、真实机场订阅周更、生产指纹漂移、逐号重绑、重绑响应
-中断对账、更新备份恢复和登录态 Muse 场景仍需独立实机验收。
+- 代码提交：`fc3df0e`
+- Run ID：`47377916058`
+- 地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47377916058>
+- 状态：成功
+- 耗时：11 分 42 秒
+- 结果：TypeScript / Vite 构建、代理池巡检测试、Windows Rust 单元测试、
+  Proxy Gate 测试与 Release、Tauri Windows NSIS 构建和 artifact 上传全部通过。
+- 唯一 annotation：第 9 步 `Check changed Rust formatting (advisory)` 返回 1；
+  该步骤不阻断后续 Rust 测试、Gate 构建和安装包构建。
+
+Artifact：
+
+- 名称：`windows-x64-nsis-acceptance`
+- ID：`15863930806`
+- 大小：18 MB
+- 下载地址：<https://github.com/dngding/multi-agent-account-manager/actions/runs/47377916058/artifacts/15863930806>
+- ZIP SHA-256：`f42d7bf3b0ce51ecbfb476d39937bd32880215f4def328534dda602bfee9aa30`
+
+| 文件 | 大小（字节） | SHA-256 |
+| --- | ---: | --- |
+| `windows-x64-nsis-acceptance.zip` | 18,912,997 | `f42d7bf3b0ce51ecbfb476d39937bd32880215f4def328534dda602bfee9aa30` |
+| `proxy-gate.exe` | 2,946,048 | `03d14ef0eae2ce5cf0d562343150ea68b49ec5ea4a02ff6bddb65a148d4eeda3` |
+| `multi-agent-account-manager.exe` | 32,565,248 | `7348e5f7957d2f7cc638ffdb0c3fd87511aa197bbc6bad978a0ac65191c53961` |
+| `叠号_0.5.0_x64-setup.exe` | 7,075,771 | `6c941020e7ffd3a6512d6c83ce8f99b2bb0c97371c7ebb1b2a2032f634af2818` |
+
+ZIP SHA-256 与 GitHub artifact digest 一致，压缩包内三个文件已重新计算 SHA-256。
+验收产物只保存在本地 `acceptance-artifacts/`，不提交到源码仓库。
+
+Gate 代理上游断线验收已使用上表中的 v0.5.0 打包产物重新完成，见
+`proxy-gate/docs/windows-acceptance-2026-12-05.md`。验证覆盖初始 200、上游断线后的
+新连接 503、已有连接关闭、Gate 保持运行和禁止直连回退。账号管理 UI 向导与事务、
+真实机场订阅周更、生产指纹漂移、逐号重绑、重绑响应中断对账、更新备份恢复和登录态
+Muse 场景仍需独立实机验收。
 
 ## 7. 实机验收矩阵
 
