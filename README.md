@@ -18,6 +18,10 @@
 > 的 fork，当前适配基线为上游 **v0.5.0**（`567e763`）。原项目及其版权归原作者所有，
 > 本项目继续遵循仓库中的 [Apache-2.0](LICENSE) 许可。Proxy Gate、代理池健康排序、
 > 周日 revision 差异、受影响账号原子重绑和 Gate 更新备份等改动由本 fork 维护。
+>
+> **平台策略：Windows 由本 fork 维护 Proxy Gate 适配；Android 直接使用原作者发布的
+> [上游版本](https://github.com/ldjx7/multi-agent-account-manager/releases)，本 fork
+> 不改造、不构建、不发布 Android APK。**
 
 ## 支持服务与核心特性
 
@@ -60,7 +64,7 @@
   - 支持 `⌘1~9` / `Ctrl+1~9` 及 `⌘↑`/`⌘↓`/`⌘[`/`⌘]` 快捷切号，全局呼出/隐藏快捷键，关闭最小化到系统托盘，随系统切换深色模式。
   - 支持每个账号独立 HTTP CONNECT / SOCKS5（含无认证与账密认证）代理及 **跨渠道路由器代理池**（支持 `{account}` 粘性会话模板、端口区间展开、批量延迟测速、状态图标指示与故障自动切换），支持 macOS / Windows / iOS，展示认证 Cookie 剩余有效期，一键复制当前账号 Cookie，并支持客户端内 GitHub Releases `SHA-256` 校验覆盖更新。
   - 适配版只从本 fork 的 Releases 检查更新；Windows 安装前会校验 SHA-256、备份当前程序、账号索引、Proxy Gate 和代理池来源配置。
-- **Windows Proxy Gate（可选）**：已适配上游 v0.5.0。首次使用可在 **设置 → Proxy Gate 账号网络隔离** 打开配置向导，自动发现本机 Gate 与 `sidecar.yaml`，显示版本、PGCP/1、入口数和检测时间；多个候选必须由用户明确选择。向导仅写叠号应用数据目录，不修改系统代理、TUN 或防火墙。新增账号或编辑已有账号时，可从本地 Mihomo / Clash 固定入口池选择代理；代理池自动检测并按可用性与延迟排序，每个账号获得独立的固定 `127.0.0.1:191xx` 入口。新增流程会在账号落盘和页面打开前完成绑定与预检，失败即回滚，不会生成直连账号。Gate 前台与托盘模式均提供带 token 校验的 PGCP/1 本机控制协议，托盘可与叠号同时运行，增删绑定或切换代理池无需重启。Proxy Gate 与上游 `proxy_pool_id` / `proxy_pool_node_id` 互斥：启用 Gate 时会清空池字段，退出 Gate 后才可重新选择上游代理池或手动代理。代理池每周更新会热重载，叠号在启动、重新聚焦和最长每 6 小时一次的比较中显示新增、删除、入口指纹漂移及受影响账号；已确认基线、最近成功观察和受影响关系只保存在应用数据目录，不改账号绑定。入口删除、静态链变化或上游断线时 fail-closed，不回退直连。账号代理区域提供诊断，可检查 Gate、控制面、代理池、周更差异、入口、孤立绑定和端口关系，不触发测速也不修改绑定。Android 在系统 WebView 支持 `PROXY_OVERRIDE` 时会等待代理确认生效后才加载或恢复账号，能力缺失、格式错误或覆盖失败均阻止打开；该机制仍是进程内代理覆盖，不等价于 Windows Gate 的固定端口与 fail-closed 隧道隔离。详见
+- **Windows Proxy Gate（可选）**：本 fork 只维护 Windows 侧适配，已适配上游 v0.5.0。首次使用可在 **设置 → Proxy Gate 账号网络隔离** 打开配置向导，自动发现本机 Gate 与 `sidecar.yaml`，显示版本、PGCP/1、入口数和检测时间；多个候选必须由用户明确选择。向导仅写叠号应用数据目录，不修改系统代理、TUN 或防火墙。新增账号或编辑已有账号时，可从本地 Mihomo / Clash 固定入口池选择代理；代理池自动检测并按可用性与延迟排序，每个账号获得独立的固定 `127.0.0.1:191xx` 入口。新增流程会在账号落盘和页面打开前完成绑定与预检，失败即回滚，不会生成直连账号。Gate 前台与托盘模式均提供带 token 校验的 PGCP/1 本机控制协议，托盘可与叠号同时运行，增删绑定或切换代理池无需重启。代理池每周更新会热重载，叠号在启动、重新聚焦和最长每 6 小时一次的比较中显示新增、删除、入口指纹漂移及受影响账号；已确认基线只保存在应用数据目录，不改账号绑定。入口删除、静态链变化或上游断线时 fail-closed，不回退直连。Android 不包含在本 fork 的适配范围。详见
 [Proxy Gate 接入说明](docs/proxy-gate-integration.md)、
 [操作手册](docs/proxy-gate-operations.md)和
 [v0.5.0 适配与验收](docs/upstream-v0.5.0-adaptation.md)。
@@ -167,7 +171,9 @@
    </p>
 3. **在叠号中绑定端口并测试**：打开叠号对应账号的 **「账号设置」**，在 **「HTTP CONNECT 代理」** 中填入对应本地代理地址（如 `http://127.0.0.1:17891` ～ `http://127.0.0.1:17895`，每个端口对应一个出口节点），点击 **「测试连接」** 显示成功即可；也可按需在下方搭配 **「自定义时区」**。
 
-> **平台补充说明**：Android 可按当前打开的账号条件式应用 WebView `PROXY_OVERRIDE`，并在能力缺失或应用失败时阻止打开；这是单 WebView 进程内的代理覆盖，不等价于 Windows 的独立固定端口隧道和系统级网络隔离。macOS / iOS 使用 Shadowrocket（小火箭）无法按端口分流，改用支持多 `listeners` 入站的 Clash 类客户端配置逻辑基本相同。
+> **平台补充说明**：Android 直接使用原作者版本，不包含本 fork 的 Proxy Gate 定制。
+> macOS / iOS 使用 Shadowrocket（小火箭）无法按端口分流，改用支持多 `listeners`
+> 入站的 Clash 类客户端配置逻辑基本相同。
 
 <p align="center">
   <img src="docs/screenshots/proxy-muse1.jpg" alt="Muse1 独立代理配置" width="240" />
@@ -214,13 +220,17 @@
 
 ## 下载与安装
 
-前往 [适配版 GitHub Releases](https://github.com/dngding/multi-agent-account-manager/releases) 下载对应平台安装包：
+Windows、macOS 和 iOS 前往
+[适配版 GitHub Releases](https://github.com/dngding/multi-agent-account-manager/releases)；
+Android 前往
+[原作者 Releases](https://github.com/ldjx7/multi-agent-account-manager/releases)
+下载上游 APK：
 
 | 平台 | 下载文件 | 架构 / 系统要求 |
 | --- | --- | --- |
 | macOS | `account-manager-macos-universal.dmg` | Apple Silicon & Intel（macOS 14.0+） |
 | Windows | `account-manager-windows-x64-setup.exe` | x64（Windows 10 / 11） |
-| Android | `account-manager-android-universal-release.apk` | 通用 ABI（Android 7.0+） |
+| Android | 原作者发布的 APK | 以原作者 Release 说明为准 |
 | iOS | `account-manager-ios-unsigned.ipa` | arm64 未签名安装包（iOS 17.0+，需自签） |
 
 > `account-manager-macos-universal.app.tar.gz` 仅用于 macOS 应用内自动更新，首次安装请下载 `.dmg`。
@@ -272,6 +282,9 @@
 
 ### Android 安装注意事项
 
+本 fork 不再构建或发布 Android APK。请从原作者 Releases 下载，避免使用旧版 fork APK
+覆盖安装后破坏应用签名或账号数据。
+
 1. **允许安装未知来源应用**：首次安装 `.apk` 以及使用应用内更新时，系统会要求授予「允许安装未知来源应用」权限，授权后返回即可调起系统安装器覆盖更新。
 2. **WebView 内核要求**：多账号隔离依赖 Android System WebView 的 `MULTI_PROFILE` 能力；如提示不支持，请在应用商店或系统更新中升级 Android System WebView（或 Chrome）。
 3. **签名一致说明**：所有 Release APK 均使用固定发布密钥签名，可直接覆盖升级并完整保留多账号登录态。
@@ -291,7 +304,8 @@
 - **维护者发布新版本**：
   1. 同步更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的应用版本号。
   2. 配置 `MAAM_UPDATE_PUBLIC_KEY` 与 `MAAM_UPDATE_SIGNING_KEY`。发布任务会校验公私钥匹配，并为 `latest.json` 生成 Ed25519 签名。
-  3. 提交并推送 `v*` 标签到本 fork（GitHub Actions 将自动编译四端安装包（macOS / Windows / Android / iOS）、生成签名 `latest.json` 并创建 Release）：
+  3. 提交并推送 `v*` 标签到本 fork（GitHub Actions 将编译 macOS / Windows / iOS
+     安装包、生成签名 `latest.json` 并创建 Release；Android 由原作者发布）：
 
      ```bash
      git tag v0.5.0

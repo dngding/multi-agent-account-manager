@@ -14,6 +14,10 @@
 
 本分支只修改用户 fork，不向原作者仓库直接推送。
 
+平台策略固定为：Windows 由本 fork 维护 Proxy Gate 适配；Android 直接使用原作者
+Release，本 fork 不修改 Android 源码、不构建 APK、不在 fork Release 中发布 Android
+资产。上游同步时 Android 文件按作者版本原样接收。
+
 ## 2. 架构
 
 Proxy Gate 继续作为独立 sidecar：
@@ -88,8 +92,9 @@ Proxy Gate 继续作为独立 sidecar：
 - [x] 更新 manifest 签名和独立更新助手的二进制自动回滚
 - [ ] 安装器退出码、首次启动和新版本健康检查的自动化端到端测试
 - [ ] 当前分支在隔离 Windows 数据目录中的完整实机验收
-- [x] Android `PROXY_OVERRIDE` fail-closed 打开流程：仅在代理确认后加载/恢复，能力缺失、格式错误或异常时阻止会话
-- [ ] Android 真机/模拟器上 `PROXY_OVERRIDE + MULTI_PROFILE`、代理断线和失败路径的实机验收
+- [x] Android 源码与上游 v0.5.0 保持一致，由原作者 Release 独立发布和维护
+- [x] fork Release 不构建、不签名、不发布 Android APK
+- [ ] 后续上游同步后复核 Android 未被本 fork 修改
 
 ## 6. CI 与产物
 
@@ -199,6 +204,7 @@ Muse 场景仍需独立实机验收。
 WebRTC 或历史关系。10 多个 Muse 账号若要求更强的风险隔离，应按账号组分到不同 Windows 用户、
 虚拟机或独立网络出口，并把 Gate 代理池固定关系作为第一层隔离。
 
-Android 可继续使用独立 WebView profile，但目前不应宣称具备 Windows Proxy Gate 等价能力。
+Android 直接使用原作者版本及独立 WebView profile；本 fork 不提供 Android Proxy Gate
+适配，也不宣称具备 Windows Proxy Gate 等价能力。
 Gate 的本地代理断线 fail-closed 已完成隔离 Windows 环路验收，但这不等同于生产账号关系、
 真实机场周更或更新恢复的完整验收。第 7 节其余场景仍应视为“实机验收待完成”。

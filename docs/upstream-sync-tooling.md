@@ -12,6 +12,10 @@
 
 工具链不自动推送、不自动合并到生产分支、不覆盖已安装程序。
 
+Android 采用上游发布策略：同步时 Android 源码按原作者版本原样接收，本仓库不生成
+Android 补丁、不构建 APK，也不在 fork Release 中发布 Android 资产。Proxy Gate 适配
+只维护 Windows 侧。
+
 ## 基线文件
 
 [`upstream-baseline.json`](../upstream-baseline.json) 记录：

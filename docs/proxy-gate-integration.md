@@ -209,10 +209,6 @@ mutation lock 内校验当前代理池来源、revision、旧 assignment 的
 - Windows 托盘和叠号并行运行时，通过带 token/instance 校验的本机控制协议协调写入。
 
 它不证明两个入口拥有不同的公网出口，也不等价于独立虚拟机、独立设备或系统级
-沙箱。Android 在系统 WebView 支持 `PROXY_OVERRIDE` 时，会把当前账号的代理规则
-应用到应用内 WebView，并且只在代理确认生效后加载或恢复页面；能力缺失、代理格式
-错误或覆盖失败都会 emit session failed、清空页面并关闭会话。Android 仍使用单进程
-WebView 代理覆盖，不能像 Windows Gate 一样为每个账号维护独立固定端口、持续健康
-检查、断线关闭旧隧道或提供系统级拒绝直连，因此只属于条件式网络绑定。Android 实机
-对 `PROXY_OVERRIDE + MULTI_PROFILE` 的组合仍需独立验收；需要已验证的完整链路隔离
-时使用 Windows 版。
+沙箱。Android 从原作者 Releases 安装并跟随上游更新；本 fork 不修改、不构建、不发布
+Android APK，也不把 Windows Proxy Gate 移植到 Android。需要已验证的固定端口和完整
+fail-closed 链路时使用 Windows 版。
