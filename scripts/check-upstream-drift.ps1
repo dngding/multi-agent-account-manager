@@ -43,8 +43,16 @@ function Invoke-Git {
         [switch]$AllowFailure
     )
 
-    $output = & git -C $RepositoryRoot -c core.quotepath=false @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        # Git writes normal progress to stderr. Capture it without letting
+        # ErrorActionPreference turn a successful native command into an error.
+        $ErrorActionPreference = "Continue"
+        $output = & git -C $RepositoryRoot -c core.quotepath=false @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
     if (-not $AllowFailure -and $exitCode -ne 0) {
         $detail = ($output | ForEach-Object { "$_" }) -join [Environment]::NewLine
         throw "git $($Arguments -join ' ') failed with exit code $exitCode.`n$detail"
