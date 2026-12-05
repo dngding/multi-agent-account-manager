@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "capturedAt": "2026-12-05T10:26:46+08:00",
+  "capturedAt": "2026-12-05T13:54:27+08:00",
   "upstream": {
     "repository": "ldjx7/multi-agent-account-manager",
     "url": "https://github.com/ldjx7/multi-agent-account-manager.git",
@@ -11,7 +11,7 @@
     "repository": "dngding/multi-agent-account-manager",
     "url": "https://github.com/dngding/multi-agent-account-manager.git",
     "branch": "integration/proxy-gate-v0.5.0",
-    "commit": "2a7f6e8c1489e445c1423b965ddb3d5acc470f0b",
+    "commit": "c3c72869f1f586b504db32cd69ea055ed9ecd915",
     "verificationCommit": "98d5492b9a148442d427ab465aa2874daaa27d64"
   },
   "versions": {
