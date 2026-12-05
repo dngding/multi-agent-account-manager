@@ -109,6 +109,16 @@ pub struct AssignmentExpectation {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignmentRemovalPrecondition {
+    pub entry_id: String,
+    pub fingerprint: String,
+    pub port: u16,
+    pub endpoint: String,
+    pub instance_id: String,
+}
+
 #[derive(Debug, Clone)]
 struct RuntimeAssignment {
     configured: Assignment,
@@ -553,7 +563,11 @@ impl Gateway {
         Ok(status)
     }
 
-    pub async fn unassign(&self, account_id: String) -> Result<Value, GatewayError> {
+    pub async fn unassign(
+        &self,
+        account_id: String,
+        precondition: Option<AssignmentRemovalPrecondition>,
+    ) -> Result<Value, GatewayError> {
         let account_id = account_id.trim().to_string();
         if account_id.is_empty() {
             return Err(GatewayError::new(
@@ -565,6 +579,42 @@ impl Gateway {
         let _guard = self.mutation_lock.lock().await;
         let mut config = GateConfig::load(&self.config_path)
             .map_err(|error| GatewayError::new(PG_POOL_001, error.to_string()))?;
+        let current = config
+            .assignments
+            .iter()
+            .find(|assignment| assignment.account_id == account_id)
+            .cloned();
+        if let Some(expected) = precondition.as_ref() {
+            match current.as_ref() {
+                Some(current)
+                    if expected.entry_id == current.entry_id
+                        && expected.fingerprint == current.fingerprint
+                        && expected.port == current.port
+                        && expected
+                            .endpoint
+                            .trim()
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(
+                                format!("http://{}", endpoint(&config.listen_host, current.port))
+                                    .trim_end_matches('/'),
+                            ) => {}
+                Some(_) => {
+                    return Err(GatewayError::new(
+                        PG_BINDING_001,
+                        "current assignment no longer matches the expected orphan binding",
+                    ))
+                }
+                None => {
+                    let status = status_from_state(&*self.inner.read().await);
+                    return Ok(json!({
+                        "accountId": account_id,
+                        "removed": false,
+                        "outcome": "already_absent",
+                        "status": status,
+                    }));
+                }
+            }
+        }
         let previous_len = config.assignments.len();
         config
             .assignments
@@ -597,6 +647,7 @@ impl Gateway {
         Ok(json!({
             "accountId": account_id,
             "removed": true,
+            "outcome": "cleaned",
             "status": status,
         }))
     }
@@ -1094,7 +1145,8 @@ mod tests {
 
     use super::{
         handle_client, health_allows, parse_connect_target, AssignmentExpectation,
-        AssignmentPrecondition, Gateway, GatewayState, PoolPrecondition, RuntimeAssignment,
+        AssignmentPrecondition, AssignmentRemovalPrecondition, Gateway, GatewayState,
+        PoolPrecondition, RuntimeAssignment,
     };
     use crate::config::{Assignment, GateConfig};
 
@@ -1477,11 +1529,51 @@ listeners:
         assert_eq!(updated.entry_id, "http:18082");
         assert_ne!(updated.fingerprint, current.fingerprint);
 
-        gateway.unassign("account-a".to_string()).await.unwrap();
+        let cleanup = AssignmentRemovalPrecondition {
+            entry_id: updated.entry_id.clone(),
+            fingerprint: updated.fingerprint.clone(),
+            port: port_start,
+            endpoint: updated.endpoint.clone(),
+            instance_id: "test-instance".to_string(),
+        };
+        let stale_cleanup = gateway
+            .unassign(
+                "account-a".to_string(),
+                Some(AssignmentRemovalPrecondition {
+                    endpoint: "http://127.0.0.1:65000".to_string(),
+                    ..cleanup.clone()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale_cleanup.code(), "PG-BINDING-001");
+        assert_eq!(GateConfig::load(&config_path).unwrap().assignments.len(), 2);
+
+        let removed = gateway
+            .unassign("account-a".to_string(), Some(cleanup.clone()))
+            .await
+            .unwrap();
+        assert_eq!(removed["outcome"], "cleaned");
+        assert_eq!(removed["removed"], true);
+        let repeated = gateway
+            .unassign("account-a".to_string(), Some(cleanup))
+            .await
+            .unwrap();
+        assert_eq!(repeated["outcome"], "already_absent");
+        assert_eq!(repeated["removed"], false);
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let stopped = TcpStream::connect(("127.0.0.1", first_port)).await;
         assert!(stopped.is_err());
         assert!(TcpStream::connect(("127.0.0.1", second_port)).await.is_ok());
+        assert_eq!(
+            GateConfig::load(&config_path)
+                .unwrap()
+                .assignments
+                .iter()
+                .map(|assignment| assignment.account_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["account-b"]
+        );
         gateway.request_shutdown();
         fs::remove_dir_all(directory).unwrap();
     }

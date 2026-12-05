@@ -65,6 +65,9 @@
 [操作手册](docs/proxy-gate-operations.md)和
 [v0.5.0 适配与验收](docs/upstream-v0.5.0-adaptation.md)。
 
+诊断列出的孤立绑定可在用户再次确认后逐条清理；命令会校验 Gate 实例、入口、指纹、
+端口和端点。启动流程不会自动删除绑定，其他 assignment 保持不变。
+
 ---
 
 ## 核心功能使用说明

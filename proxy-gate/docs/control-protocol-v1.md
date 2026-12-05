@@ -48,7 +48,7 @@ Example request and response:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"token":"...","instanceId":"...","protocolVersion":1}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":"PGCP/1","protocolVersion":1,"instanceId":"...","pid":12345,"startedAtMs":1790000000000,"capabilities":["assignment.assign.precondition.v1"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":"PGCP/1","protocolVersion":1,"instanceId":"...","pid":12345,"startedAtMs":1790000000000,"capabilities":["assignment.assign.precondition.v1","assignment.unassign.precondition.v1"]}}
 ```
 
 The hello token can alternatively be supplied as
@@ -77,7 +77,10 @@ Result:
   "instanceId": "...",
   "pid": 12345,
   "startedAtMs": 1790000000000,
-  "capabilities": ["assignment.assign.precondition.v1"]
+  "capabilities": [
+    "assignment.assign.precondition.v1",
+    "assignment.unassign.precondition.v1"
+  ]
 }
 ```
 
@@ -210,12 +213,42 @@ Result:
 
 ### `assignment.unassign`
 
-Parameter: `accountId`.
+Parameters:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `accountId` | string | Stable provider-scoped account ID |
+| `precondition` | object | Optional guarded orphan cleanup |
+
+Without `precondition`, an absent account returns `PG-ENTRY-001`.
+
+Guarded cleanup requires the `assignment.unassign.precondition.v1`
+capability:
+
+```json
+{
+  "accountId": "muse:account-uuid",
+  "precondition": {
+    "entryId": "http:18081",
+    "fingerprint": "sha256:...",
+    "port": 19100,
+    "endpoint": "http://127.0.0.1:19100",
+    "instanceId": "<32 lowercase hexadecimal characters>"
+  }
+}
+```
+
+The control instance ID and all assignment fields are checked before the
+configuration mutation. A mismatch returns `PG-BINDING-001` and leaves the
+assignment and listener unchanged. If the target is already absent, the
+result has `removed: false` and `outcome: already_absent`; this makes a repeated
+cleanup idempotent without modifying other assignments.
 
 The command atomically removes the assignment from configuration, removes the
 target runtime assignment, increments its generation to close in-flight
 connections, and stops only that account's listener. Other account listeners
-remain active.
+remain active. A successful removal returns
+`{"removed":true,"outcome":"cleaned","status":{...}}`.
 
 ### `system.shutdown`
 

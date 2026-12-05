@@ -132,7 +132,15 @@ Gate fail-closed，账号页面保持不可打开，不回退直连。
 - 账号本地端点与 Gate 绑定的关系；
 - 孤立绑定、缺失绑定和 `19100-19199` 端口问题。
 
-诊断不触发完整测速，也不自动修改绑定。常见错误码：
+诊断不触发完整测速，也不自动修改绑定。孤立绑定列表只在 Gate 控制面可用时开放逐条清理：
+
+1. 点击“诊断 Proxy Gate”，确认目标 `accountId` 已不在账号库。
+2. 点击该行的“清理孤立绑定”，阅读并确认只解除此账号的提示。
+3. 叠号提交诊断时的 Gate instance、入口、fingerprint、端口和端点。Gate 在同一 mutation
+   lock 内比对，任一状态变化都会拒绝，且不修改其他 assignment。
+4. 清理成功后界面自动重跑诊断；重复提交会显示“已不存在”，不会再次写配置。
+
+常见错误码：
 
 | 错误码 | 处理 |
 | --- | --- |
@@ -141,6 +149,9 @@ Gate fail-closed，账号页面保持不可打开，不回退直连。
 | `PROXY_GATE_ACCOUNT_ENDPOINT_CHANGED` | 账号端点已变化，刷新后重新诊断 |
 | `PROXY_GATE_REBIND_RECONCILE_PENDING` | Gate 已提交但快照未同步，停止重试并重新诊断 |
 | `PROXY_GATE_REBIND_RECONCILE_UNKNOWN` | 绑定既不是完整旧状态也不是完整新状态，人工核对 |
+| `PROXY_GATE_ORPHAN_STALE` | Gate 实例或目标绑定已变化，重新诊断后再确认 |
+| `PROXY_GATE_ORPHAN_ACCOUNT_EXISTS` | accountId 已重新出现在账号库，拒绝清理并刷新账号 |
+| `PROXY_GATE_ORPHAN_CONFIRMATION_REQUIRED` | 未收到明确确认，拒绝写入 |
 | `ACCOUNT_PROXY_MODE_CONFLICT` | 清除代理池字段或退出 Gate，保留一种模式 |
 | `ACCOUNT_PROXY_POOL_UNAVAILABLE` | 重新同步或选择可用代理池 |
 
@@ -183,6 +194,8 @@ $env:DIEHAO_PROXY_POOL_FILE = "C:\temp\sidecar-acceptance.yaml"
 - 60 秒内重复聚焦不会重复请求，超过间隔后恢复检查；
 - 提醒中的入口按钮能打开受影响账号并继续原子重绑；
 - 受影响账号逐号重绑，成功后剩余数下降；
+- 孤立绑定必须明确确认后逐条清理，changed instance/entry/fingerprint/port/endpoint 均拒绝；
+- 重复清理返回 `already_absent`，其他 assignment 和 listener 保持；
 - Gate 已提交但响应中断时能识别目标、旧绑定和未知状态；
 - 更新备份、跨文件恢复、待恢复计划阻断均正常；
 - NSIS 安装包能安装、启动并通过 SHA-256 校验。

@@ -104,7 +104,11 @@ $env:PROXY_GATE_CONFIG = "C:\path\to\proxy-gate.json"
 3. 诊断不会修改 Gate、代理池或账号绑定；它会更新
    `%APPDATA%\com.ldjx.accountmanager\proxy-pool-revision.json` 中的最近成功观察，
    避免下一次检查失败时丢失上次可见状态。
-4. 孤立绑定只报告；后续修复动作必须由用户再次确认后才会执行。
+4. 孤立绑定只报告，启动和普通诊断都不会自动解除。Gate 运行时，用户可以逐条点击
+   “清理孤立绑定”并在系统确认框中再次确认；命令只接受已不在账号库的 `accountId`，
+   并把诊断时的 Gate instance、`entryId`、fingerprint、port 和 endpoint 作为原子前置条件。
+   任一项变化都会返回 stale 错误且不写入；删除成功只关闭该孤立 listener，其他绑定保留。
+   再次提交同一目标会返回 `already_absent`，不会把正常缺失当成清理成功。
 
 更新前备份：
 

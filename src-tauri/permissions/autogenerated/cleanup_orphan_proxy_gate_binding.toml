@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cleanup-orphan-proxy-gate-binding"
+description = "Enables the cleanup_orphan_proxy_gate_binding command without any pre-configured scope."
+commands.allow = ["cleanup_orphan_proxy_gate_binding"]
+
+[[permission]]
+identifier = "deny-cleanup-orphan-proxy-gate-binding"
+description = "Denies the cleanup_orphan_proxy_gate_binding command without any pre-configured scope."
+commands.deny = ["cleanup_orphan_proxy_gate_binding"]

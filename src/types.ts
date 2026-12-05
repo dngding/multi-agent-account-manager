@@ -286,6 +286,7 @@ export interface ProxyGateDiagnostics {
   healthy: boolean;
   running: boolean;
   controlAvailable: boolean;
+  controlInstanceId?: string | null;
   exePath: string;
   exeExists: boolean;
   configPath: string;
@@ -299,8 +300,17 @@ export interface ProxyGateDiagnostics {
   orphanAssignmentCount: number;
   missingBindingCount: number;
   orphanAccountIds: string[];
+  orphanAssignments: ProxyGateAssignment[];
   missingBindingAccountIds: string[];
   items: ProxyGateDiagnosticItem[];
+}
+
+export interface ProxyGateOrphanCleanupResult {
+  status: "cleaned" | "already_absent";
+  accountId: string;
+  removed: boolean;
+  controlInstanceId: string;
+  message: string;
 }
 
 export interface QuotaDetail {

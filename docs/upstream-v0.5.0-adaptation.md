@@ -72,6 +72,7 @@ Proxy Gate 继续作为独立 sidecar：
 - `get_proxy_pool_diff`
 - `confirm_proxy_pool_revision`
 - `rebind_proxy_gate_account`
+- `cleanup_orphan_proxy_gate_binding`
 - `list_update_backups`
 - `verify_update_backup`
 - `schedule_update_restore`
@@ -79,7 +80,7 @@ Proxy Gate 继续作为独立 sidecar：
 ## 5. 尚未完成
 
 - [ ] 旧账号首次迁移到 Gate 时的批量预检报告和分批重绑工具
-- [ ] 孤立绑定的人工确认清理操作
+- [x] 孤立绑定的人工确认、实例/绑定前置条件校验和幂等清理操作
 - [ ] 更新 manifest 签名和独立更新助手的二进制自动回滚
 - [ ] 安装器退出码、首次启动和新版本健康检查的自动化端到端测试
 - [ ] 当前分支在隔离 Windows 数据目录中的完整实机验收

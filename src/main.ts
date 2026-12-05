@@ -39,6 +39,7 @@ import type {
   ProxyGateAssignment,
   ProxyGateDiagnostics,
   ProxyGateExecutableCandidate,
+  ProxyGateOrphanCleanupResult,
   ProxyGateProbeSnapshot,
   ProxyGateSetupSnapshot,
   ProxyGateSnapshot,
@@ -80,6 +81,7 @@ type AccountDraft = {
   gateDiagnosing?: boolean;
   gateDiagnostics?: ProxyGateDiagnostics | null;
   gateDiagnosticsError?: string | null;
+  gateOrphanCleaning?: string | null;
   gatePoolDiff?: ProxyPoolRevisionDiff | null;
   gatePoolDiffError?: string | null;
   gateSuccess?: string | null;
@@ -479,7 +481,8 @@ function renderProxyGateDiagnostics(
   error: string | null | undefined,
   poolDiffError: string | null | undefined,
   loading: boolean,
-  confirming = false
+  confirming = false,
+  orphanCleaning: string | null = null
 ): string {
   if (!loading && !diagnostics && !error && !poolDiff && !poolDiffError) return "";
   const poolDiffMarkup = renderProxyPoolDiff(poolDiff, poolDiffError, confirming);
@@ -508,6 +511,38 @@ function renderProxyGateDiagnostics(
   const checkedAt = new Date(diagnostics.checkedAtMs).toLocaleString("zh-CN", {
     hour12: false
   });
+  const canCleanOrphans = Boolean(
+    diagnostics.running &&
+      diagnostics.controlAvailable &&
+      diagnostics.controlInstanceId
+  );
+  const orphanRows = diagnostics.orphanAssignments
+    .map(
+      (assignment) => `<div class="proxy-gate-orphan-row">
+        <div class="proxy-gate-orphan-detail">
+          <code>${escapeHtml(assignment.accountId)}</code>
+          <span>${escapeHtml(assignment.displayName || assignment.entryId)} · ${escapeHtml(assignment.endpoint)}</span>
+        </div>
+        <button class="btn danger-outline mini-test-btn" type="button"
+          data-proxy-gate-orphan-cleanup
+          data-account-id="${escapeHtml(assignment.accountId)}"
+          data-entry-id="${escapeHtml(assignment.entryId)}"
+          data-fingerprint="${escapeHtml(assignment.fingerprint)}"
+          data-port="${assignment.port}"
+          data-endpoint="${escapeHtml(assignment.endpoint)}"
+          ${!canCleanOrphans || orphanCleaning ? "disabled" : ""}>
+          ${orphanCleaning === assignment.accountId ? t("清理中...") : t("清理孤立绑定")}
+        </button>
+      </div>`
+    )
+    .join("");
+  const orphanMarkup = diagnostics.orphanAssignments.length
+    ? `<div class="proxy-gate-orphans">
+        <div class="proxy-gate-diagnostics-title">${t("孤立绑定")} · ${diagnostics.orphanAssignments.length}</div>
+        <div class="proxy-gate-diagnostics-hint">${canCleanOrphans ? t("该 accountId 已不在账号库，可由 Gate 原子解除。") : t("启动 Gate 并重新诊断后才能清理。")}</div>
+        <div class="proxy-gate-orphan-list">${orphanRows}</div>
+      </div>`
+    : "";
   const items = diagnostics.items.length
     ? diagnostics.items
         .map(
@@ -536,6 +571,7 @@ function renderProxyGateDiagnostics(
     </div>
     ${diagnostics.poolPath ? `<div class="proxy-gate-diagnostics-path" title="${escapeHtml(diagnostics.poolPath)}">代理池：${escapeHtml(diagnostics.poolPath)}${diagnostics.poolRevision ? ` · ${escapeHtml(diagnostics.poolRevision)}` : ""}</div>` : ""}
     <div class="proxy-gate-diagnostics-list">${items}</div>
+    ${orphanMarkup}
     ${poolDiffMarkup}
   </div>`;
 }
@@ -5971,7 +6007,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   modal.gateDiagnosticsError,
                   modal.gatePoolDiffError,
                   Boolean(modal.gateDiagnosing),
-                  Boolean(modal.gatePoolConfirming)
+                  Boolean(modal.gatePoolConfirming),
+                  modal.gateOrphanCleaning ?? null
                 )}
               </div>
             ` : ""}
@@ -14406,6 +14443,70 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.gateDiagnosing = false;
       if (modal === currentModal) render();
     }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-proxy-gate-orphan-cleanup]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const currentModal = modal;
+      if (
+        (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+        currentModal.gateOrphanCleaning
+      ) {
+        return;
+      }
+      const accountId = button.dataset.accountId ?? "";
+      const entryId = button.dataset.entryId ?? "";
+      const fingerprint = button.dataset.fingerprint ?? "";
+      const port = Number(button.dataset.port ?? "0");
+      const endpoint = button.dataset.endpoint ?? "";
+      const instanceId = currentModal.gateDiagnostics?.controlInstanceId ?? "";
+      if (!accountId || !entryId || !fingerprint || !port || !endpoint || !instanceId) {
+        currentModal.gateError = t("诊断状态不完整，请重新运行诊断");
+        render();
+        return;
+      }
+      if (!window.confirm(t("确认清理孤立绑定 {0}？只解除该 accountId，其他绑定保持不变。", accountId))) {
+        return;
+      }
+      currentModal.gateOrphanCleaning = accountId;
+      currentModal.gateError = null;
+      currentModal.gateSuccess = null;
+      render();
+      try {
+        const result = await invoke<ProxyGateOrphanCleanupResult>(
+          "cleanup_orphan_proxy_gate_binding",
+          {
+            accountId,
+            expectedEntryId: entryId,
+            expectedFingerprint: fingerprint,
+            expectedPort: port,
+            expectedEndpoint: endpoint,
+            expectedInstanceId: instanceId,
+            confirmed: true,
+          }
+        );
+        if (modal !== currentModal) return;
+        currentModal.gateSuccess = result.status === "already_absent"
+          ? t("目标绑定已不存在，无需再次清理")
+          : t("孤立绑定已清理，其他账号绑定未修改");
+        const [diagnosticsResult, poolDiffResult] = await Promise.allSettled([
+          invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+          invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+        ]);
+        if (modal !== currentModal) return;
+        if (diagnosticsResult.status === "fulfilled") {
+          currentModal.gateDiagnostics = diagnosticsResult.value;
+        }
+        if (poolDiffResult.status === "fulfilled") {
+          currentModal.gatePoolDiff = poolDiffResult.value;
+        }
+      } catch (error) {
+        if (modal === currentModal) currentModal.gateError = String(error);
+      } finally {
+        currentModal.gateOrphanCleaning = null;
+        if (modal === currentModal) render();
+      }
+    });
   });
 
   document.querySelector("#proxy-pool-confirm-baseline")?.addEventListener("click", async () => {

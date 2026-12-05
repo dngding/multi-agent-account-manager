@@ -25,6 +25,7 @@ const PROXY_POOL_REVISION_SCHEMA_VERSION: u64 = 1;
 const CONTROL_PROTOCOL_VERSION: u64 = 1;
 const CONTROL_SCHEMA_VERSION: u64 = 1;
 const ASSIGNMENT_PRECONDITION_V1: &str = "assignment.assign.precondition.v1";
+const ASSIGNMENT_UNASSIGN_PRECONDITION_V1: &str = "assignment.unassign.precondition.v1";
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROXY_POOL_REVISION_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROXY_POOL_DIFF_ENTRIES: usize = 4096;
@@ -214,6 +215,7 @@ pub struct ProxyGateDiagnostics {
   pub healthy: bool,
   pub running: bool,
   pub control_available: bool,
+  pub control_instance_id: Option<String>,
   pub exe_path: String,
   pub exe_exists: bool,
   pub config_path: String,
@@ -227,13 +229,35 @@ pub struct ProxyGateDiagnostics {
   pub orphan_assignment_count: usize,
   pub missing_binding_count: usize,
   pub orphan_account_ids: Vec<String>,
+  pub orphan_assignments: Vec<ProxyGateAssignment>,
   pub missing_binding_account_ids: Vec<String>,
   pub items: Vec<ProxyGateDiagnosticItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGateOrphanCleanupResult {
+  pub status: String,
+  pub account_id: String,
+  pub removed: bool,
+  pub control_instance_id: String,
+  pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyGateOrphanCleanupExpectation {
+  pub account_id: String,
+  pub entry_id: String,
+  pub fingerprint: String,
+  pub port: u16,
+  pub endpoint: String,
+  pub control_instance_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProxyGateAccountDiagnostics {
   orphan_account_ids: Vec<String>,
+  orphan_assignments: Vec<ProxyGateAssignment>,
   missing_binding_account_ids: Vec<String>,
   endpoint_mismatch_account_ids: Vec<String>,
   invalid_binding_account_ids: Vec<String>,
@@ -1041,6 +1065,7 @@ impl ProxyGateAdapter {
       healthy: false,
       running: false,
       control_available: false,
+      control_instance_id: None,
       exe_path: exe_path.display().to_string(),
       exe_exists,
       config_path: config_path.display().to_string(),
@@ -1054,6 +1079,7 @@ impl ProxyGateAdapter {
       orphan_assignment_count: 0,
       missing_binding_count: 0,
       orphan_account_ids: Vec::new(),
+      orphan_assignments: Vec::new(),
       missing_binding_account_ids: Vec::new(),
       items: Vec::new(),
     };
@@ -1129,6 +1155,7 @@ impl ProxyGateAdapter {
       Ok(descriptor) => {
         report.running = true;
         report.control_available = true;
+        report.control_instance_id = Some(descriptor.instance_id.clone());
         Some(descriptor)
       }
       Err(error) => {
@@ -1267,6 +1294,7 @@ impl ProxyGateAdapter {
     report.orphan_assignment_count = account_report.orphan_account_ids.len();
     report.missing_binding_count = account_report.missing_binding_account_ids.len();
     report.orphan_account_ids = account_report.orphan_account_ids.clone();
+    report.orphan_assignments = account_report.orphan_assignments.clone();
     report.missing_binding_account_ids = account_report.missing_binding_account_ids.clone();
 
     if !account_report.orphan_account_ids.is_empty() {
@@ -1846,6 +1874,77 @@ impl ProxyGateAdapter {
     Ok(())
   }
 
+  pub fn cleanup_orphan(
+    &self,
+    expected: &ProxyGateOrphanCleanupExpectation,
+  ) -> Result<ProxyGateOrphanCleanupResult, String> {
+    let _operation = self.lock_operation()?;
+    if expected.account_id.trim().is_empty()
+      || expected.entry_id.trim().is_empty()
+      || expected.fingerprint.trim().is_empty()
+      || expected.endpoint.trim().is_empty()
+      || expected.control_instance_id.trim().is_empty()
+    {
+      return Err("孤儿绑定清理参数不完整，已拒绝写入".to_string());
+    }
+    let descriptor = self.require_live_descriptor()?;
+    if descriptor.instance_id != expected.control_instance_id {
+      return Err(
+        "PROXY_GATE_ORPHAN_STALE: Gate 实例已变化，请重新诊断后再确认清理".to_string(),
+      );
+    }
+    let mut params = Map::new();
+    params.insert(
+      "accountId".to_string(),
+      Value::String(expected.account_id.clone()),
+    );
+    params.insert(
+      "precondition".to_string(),
+      json!({
+        "entryId": expected.entry_id,
+        "fingerprint": expected.fingerprint,
+        "port": expected.port,
+        "endpoint": expected.endpoint,
+        "instanceId": expected.control_instance_id,
+      }),
+    );
+    let value = self.rpc_call_with_required_capability(
+      &descriptor,
+      "assignment.unassign",
+      params,
+      CONTROL_READ_TIMEOUT,
+      Some(ASSIGNMENT_UNASSIGN_PRECONDITION_V1),
+    )?;
+    let output: UnassignOutput = serde_json::from_value(value)
+      .map_err(|error| format!("Proxy Gate 孤儿绑定清理结果格式无效：{error}"))?;
+    if output.account_id != expected.account_id {
+      return Err(
+        "PROXY_GATE_ORPHAN_STALE: Gate 返回的 accountId 与确认目标不一致，已停止处理".to_string(),
+      );
+    }
+    let status = match output.outcome.as_str() {
+      "cleaned" if output.removed => "cleaned",
+      "already_absent" if !output.removed => "already_absent",
+      _ => {
+        return Err(format!(
+          "Proxy Gate 孤儿绑定清理结果不一致：outcome={}, removed={}",
+          output.outcome, output.removed
+        ))
+      }
+    };
+    Ok(ProxyGateOrphanCleanupResult {
+      status: status.to_string(),
+      account_id: output.account_id,
+      removed: output.removed,
+      control_instance_id: descriptor.instance_id,
+      message: if output.removed {
+        "孤立绑定已清理；其他账号绑定保持不变。".to_string()
+      } else {
+        "目标孤立绑定已不存在；其他账号绑定未修改。".to_string()
+      },
+    })
+  }
+
   pub fn set_pool_source(&self, source_path: &str) -> Result<(), String> {
     let _operation = self.lock_operation()?;
     let source = if source_path.trim().is_empty() {
@@ -1999,7 +2098,7 @@ impl ProxyGateAdapter {
       .is_some_and(|required| !control_hello_capabilities(&hello).contains(required))
     {
       return Err(
-        "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子重绑，请升级 Gate"
+        "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子操作，请升级 Gate"
           .to_string(),
       );
     }
@@ -2555,6 +2654,14 @@ struct SystemSnapshotOutput {
 #[serde(rename_all = "camelCase")]
 struct AssignOutput {
   assignment: ProxyGateRuntimeAssignment,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnassignOutput {
+  account_id: String,
+  removed: bool,
+  outcome: String,
 }
 
 fn read_config(path: &Path) -> Result<GateConfig, String> {
@@ -3636,6 +3743,7 @@ fn analyze_gate_accounts(
       result
         .orphan_account_ids
         .push(assignment.account_id.clone());
+      result.orphan_assignments.push(assignment.clone());
     } else if !assignment.binding_valid {
       result
         .invalid_binding_account_ids
@@ -3689,6 +3797,12 @@ fn analyze_gate_accounts(
 
   result.orphan_account_ids.sort();
   result.orphan_account_ids.dedup();
+  result
+    .orphan_assignments
+    .sort_by(|left, right| left.account_id.cmp(&right.account_id));
+  result
+    .orphan_assignments
+    .dedup_by(|left, right| left.account_id == right.account_id);
   result.missing_binding_account_ids.sort();
   result.missing_binding_account_ids.dedup();
   result.endpoint_mismatch_account_ids.sort();
@@ -4331,6 +4445,19 @@ mod tests {
         "muse:duplicate-b".to_string(),
         "muse:orphan".to_string(),
         "muse:out-of-range".to_string(),
+      ]
+    );
+    assert_eq!(
+      report
+        .orphan_assignments
+        .iter()
+        .map(|item| item.account_id.as_str())
+        .collect::<Vec<_>>(),
+      vec![
+        "muse:duplicate-a",
+        "muse:duplicate-b",
+        "muse:orphan",
+        "muse:out-of-range",
       ]
     );
     assert_eq!(

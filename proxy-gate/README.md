@@ -152,7 +152,10 @@ static chain. Every health interval the gate reloads `sidecar.yaml`.
 The sidecar pool is hot-reloaded without restart. PGCP/1 can also add, update,
 or remove one account listener at runtime. Unassigning one account closes only
 that account's listener and active generations; other assignments keep
-running. The offline CLI remains useful for setup and inspection, but the
+running. Guarded unassign additionally checks the control instance, entry,
+fingerprint, port, and endpoint under the mutation lock. A repeated guarded
+remove reports `already_absent` without rewriting the configuration. The
+offline CLI remains useful for setup and inspection, but the
 account manager does not mutate a live Gate through CLI commands.
 
 ## Configuration

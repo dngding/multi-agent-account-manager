@@ -14,13 +14,15 @@ use tokio::time::timeout;
 
 use crate::config::atomic_write_json;
 use crate::gateway::{
-    control_path_for, AssignmentPrecondition, AssignmentStatus, Gateway, GatewayError,
+    control_path_for, AssignmentPrecondition, AssignmentRemovalPrecondition, AssignmentStatus,
+    Gateway, GatewayError,
 };
 
 pub const PROTOCOL_NAME: &str = "PGCP/1";
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const SCHEMA_VERSION: u64 = 1;
 const ASSIGNMENT_PRECONDITION_V1: &str = "assignment.assign.precondition.v1";
+const ASSIGNMENT_UNASSIGN_PRECONDITION_V1: &str = "assignment.unassign.precondition.v1";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -573,7 +575,18 @@ async fn dispatch(
         }
         "assignment.unassign" => {
             let account_id = required_string(&request.params, "accountId")?;
-            map_gateway_result(context.gateway.unassign(account_id).await)?
+            let precondition = optional_assignment_removal_precondition(&request.params)?;
+            if precondition.as_ref().is_some_and(|expected| {
+                expected.instance_id != context.descriptor.instance_id
+            }) {
+                return Err(RpcFailure::new(
+                    Value::Null,
+                    -32002,
+                    PG_INSTANCE_001,
+                    "assignment cleanup instanceId does not match this Gate instance",
+                ));
+            }
+            map_gateway_result(context.gateway.unassign(account_id, precondition).await)?
         }
         "system.shutdown" => {
             return Ok(CommandOutcome {
@@ -606,7 +619,10 @@ async fn hello_result(context: &ServerContext) -> Value {
         "instanceId": context.descriptor.instance_id,
         "pid": context.descriptor.pid,
         "startedAtMs": context.descriptor.started_at_ms,
-        "capabilities": [ASSIGNMENT_PRECONDITION_V1],
+        "capabilities": [
+            ASSIGNMENT_PRECONDITION_V1,
+            ASSIGNMENT_UNASSIGN_PRECONDITION_V1,
+        ],
     })
 }
 
@@ -691,6 +707,27 @@ fn optional_port(params: &Map<String, Value>) -> std::result::Result<Option<u16>
 fn optional_assignment_precondition(
     params: &Map<String, Value>,
 ) -> std::result::Result<Option<AssignmentPrecondition>, RpcFailure> {
+    let Some(value) = params.get("precondition") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|error| {
+            RpcFailure::new(
+                Value::Null,
+                -32602,
+                PG_PROTO_001,
+                format!("params.precondition is invalid: {error}"),
+            )
+        })
+}
+
+fn optional_assignment_removal_precondition(
+    params: &Map<String, Value>,
+) -> std::result::Result<Option<AssignmentRemovalPrecondition>, RpcFailure> {
     let Some(value) = params.get("precondition") else {
         return Ok(None);
     };

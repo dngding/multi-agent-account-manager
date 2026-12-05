@@ -20,8 +20,8 @@ mod updater;
 use platform::ProxyTestResult;
 use proxy_gate_adapter::{
   ProxyGateAccountRef, ProxyGateAdapter, ProxyGateDiagnostics, ProxyGateProbeSnapshot,
-  ProxyGateReassignPrecondition, ProxyGateSetupSnapshot, ProxyGateSnapshot, ProxyGateStatus,
-  ProxyPoolRevisionDiff,
+  ProxyGateOrphanCleanupExpectation, ProxyGateOrphanCleanupResult, ProxyGateReassignPrecondition,
+  ProxyGateSetupSnapshot, ProxyGateSnapshot, ProxyGateStatus, ProxyPoolRevisionDiff,
 };
 use safe_updater::{SafeUpdater, UpdateBackupInfo};
 use session_manager::{
@@ -1590,6 +1590,61 @@ async fn unassign_proxy_gate_account(
 }
 
 #[tauri::command]
+async fn cleanup_orphan_proxy_gate_binding(
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  account_id: String,
+  expected_entry_id: String,
+  expected_fingerprint: String,
+  expected_port: u16,
+  expected_endpoint: String,
+  expected_instance_id: String,
+  confirmed: bool,
+  webview: tauri::Webview,
+) -> Result<ProxyGateOrphanCleanupResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以清理 Proxy Gate 孤立绑定".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  if !confirmed {
+    return Err("PROXY_GATE_ORPHAN_CONFIRMATION_REQUIRED: 必须明确确认后才能清理".to_string());
+  }
+  let account_id = account_id.trim().to_string();
+  let (provider_id, uuid) = account_id
+    .split_once(':')
+    .filter(|(provider, uuid)| {
+      !provider.trim().is_empty() && !uuid.trim().is_empty() && !uuid.contains(':')
+    })
+    .ok_or_else(|| "accountId 必须是 provider:uuid 格式".to_string())?;
+  let normalized_account_id = format!("{}:{}", provider_id.trim().to_lowercase(), uuid.trim());
+  if normalized_account_id != account_id {
+    return Err("accountId 必须使用规范的小写 provider:uuid 格式".to_string());
+  }
+  let accounts = mgr.get_snapshot().await.accounts;
+  if accounts.iter().any(|account| {
+    format!("{}:{}", account.provider_id.as_str(), account.uuid) == normalized_account_id
+  }) {
+    return Err(
+      "PROXY_GATE_ORPHAN_ACCOUNT_EXISTS: 该 accountId 仍存在于账号库，已拒绝清理".to_string(),
+    );
+  }
+  let expected = ProxyGateOrphanCleanupExpectation {
+    account_id: normalized_account_id,
+    entry_id: expected_entry_id,
+    fingerprint: expected_fingerprint,
+    port: expected_port,
+    endpoint: expected_endpoint,
+    control_instance_id: expected_instance_id,
+  };
+  let adapter = adapter.inner().clone();
+  tokio::task::spawn_blocking(move || adapter.cleanup_orphan(&expected))
+    .await
+    .map_err(|error| format!("孤儿绑定清理任务中断: {error}"))?
+}
+
+#[tauri::command]
 async fn reload_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2788,6 +2843,7 @@ pub fn run() {
       assign_proxy_gate_account,
       rebind_proxy_gate_account,
       unassign_proxy_gate_account,
+      cleanup_orphan_proxy_gate_binding,
       copy_account_cookie,
       import_account_cookies,
       start_cue_browser_login,

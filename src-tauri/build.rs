@@ -26,6 +26,7 @@ const APP_COMMANDS: &[&str] = &[
   "assign_proxy_gate_account",
   "rebind_proxy_gate_account",
   "unassign_proxy_gate_account",
+  "cleanup_orphan_proxy_gate_binding",
   "copy_account_cookie",
   "import_account_cookies",
   "start_cue_browser_login",

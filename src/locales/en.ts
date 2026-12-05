@@ -995,4 +995,13 @@ export const english = {
   "角色名称不能为空": "Role name is required",
   "默认 Cue Agent（按群聊会话自动）": "Default Cue Agent (auto by group chat)",
   "Cue 角色：{0}": "Cue role: {0}",
+  "孤立绑定": "Orphaned bindings",
+  "该 accountId 已不在账号库，可由 Gate 原子解除。": "This account ID is no longer in the account library and can be removed atomically by Gate.",
+  "启动 Gate 并重新诊断后才能清理。": "Start Gate and run diagnostics again before cleanup.",
+  "清理孤立绑定": "Clean orphaned binding",
+  "清理中...": "Cleaning...",
+  "诊断状态不完整，请重新运行诊断": "Diagnostic state is incomplete. Run diagnostics again.",
+  "确认清理孤立绑定 {0}？只解除该 accountId，其他绑定保持不变。": "Clean orphaned binding {0}? Only this account ID will be unassigned; all other bindings stay unchanged.",
+  "目标绑定已不存在，无需再次清理": "The target binding is already absent; no further cleanup is needed.",
+  "孤立绑定已清理，其他账号绑定未修改": "Orphaned binding removed; all other account bindings are unchanged.",
 } as const;
