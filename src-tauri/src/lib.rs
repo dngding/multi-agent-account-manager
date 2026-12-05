@@ -9,6 +9,7 @@ mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
 mod proxy_gate_adapter;
+mod proxy_gate_migration;
 mod safe_updater;
 mod session_manager;
 mod singbox_sidecar;
@@ -23,6 +24,9 @@ use proxy_gate_adapter::{
   ProxyGateAccountRef, ProxyGateAdapter, ProxyGateDiagnostics, ProxyGateProbeSnapshot,
   ProxyGateOrphanCleanupExpectation, ProxyGateOrphanCleanupResult, ProxyGateReassignPrecondition,
   ProxyGateSetupSnapshot, ProxyGateSnapshot, ProxyGateStatus, ProxyPoolRevisionDiff,
+};
+use proxy_gate_migration::{
+  ProxyGateMigrationReport, ProxyGateMigrationResult,
 };
 use safe_updater::{SafeUpdater, UpdateBackupInfo};
 use session_manager::{
@@ -1170,6 +1174,357 @@ async fn diagnose_proxy_gate(
   tokio::task::spawn_blocking(move || adapter.diagnose(&accounts))
     .await
     .map_err(|error| format!("诊断任务中断: {error}"))
+}
+
+#[tauri::command]
+async fn plan_proxy_gate_account_migration(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  pool_source_path: String,
+  entry_id: String,
+  webview: tauri::Webview,
+) -> Result<ProxyGateMigrationReport, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以生成 Proxy Gate 批量迁移计划".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  let _operation = proxy_gate_migration::try_acquire_operation()?;
+  if pool_source_path.trim().is_empty() || entry_id.trim().is_empty() {
+    return Err("必须明确选择代理池来源和目标 Gate 入口".to_string());
+  }
+  let manager = mgr.get_snapshot().await;
+  if !manager.conflicts.is_empty() {
+    return Err("请先处理 UUID 归属冲突后再生成批量迁移计划".to_string());
+  }
+  let adapter = adapter.inner().clone();
+  let source = pool_source_path.trim().to_string();
+  let entry_id = entry_id.trim().to_string();
+  let probe_adapter = adapter.clone();
+  let probe_source = source.clone();
+  let probe = tokio::task::spawn_blocking(move || {
+    probe_adapter.probe_selected_pool_source(&probe_source)
+  })
+  .await
+  .map_err(|error| format!("批量迁移预检任务中断：{error}"))??;
+  let target = probe
+    .entries
+    .iter()
+    .find(|entry| entry.entry_id == entry_id)
+    .cloned()
+    .ok_or_else(|| "PROXY_GATE_ENTRY_MISSING: 所选入口不在明确选择的代理池中".to_string())?;
+  let snapshot = adapter.snapshot();
+  let mut eligible_accounts = Vec::new();
+  let mut ineligible_accounts = Vec::new();
+  for account in manager.accounts.iter().cloned() {
+    let is_gate = is_proxy_gate_endpoint(account.proxy_url.as_deref());
+    match proxy_gate_migration::classify_account(
+      &account,
+      &snapshot.assignments,
+      is_gate,
+      &target.entry_id,
+      &target.fingerprint,
+    ) {
+      Ok(candidate) => eligible_accounts.push(candidate),
+      Err(issue) => ineligible_accounts.push(issue),
+    }
+  }
+  let all_account_refs = manager
+    .accounts
+    .iter()
+    .map(|account| ProxyGateAccountRef {
+      account_id: proxy_gate_migration::account_id(account.provider_id.as_str(), &account.uuid),
+      proxy_url: account.proxy_url.clone(),
+    })
+    .collect::<Vec<_>>();
+  let all_diff = adapter.proxy_pool_diff(&all_account_refs);
+  let baseline_confirmation_blocked = !all_diff.affected_account_ids.is_empty();
+  let now = proxy_gate_migration::now_ms();
+  let results = eligible_accounts
+    .iter()
+    .map(|account| ProxyGateMigrationResult {
+      account_id: account.account_id.clone(),
+      provider_id: account.provider_id.clone(),
+      uuid: account.uuid.clone(),
+      alias: account.alias.clone(),
+      status: "pending".to_string(),
+      endpoint: None,
+      error: None,
+    })
+    .collect::<Vec<_>>();
+  let report = ProxyGateMigrationReport {
+    schema_version: proxy_gate_migration::MIGRATION_SCHEMA_VERSION,
+    plan_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+    created_at_ms: now,
+    updated_at_ms: now,
+    status: if eligible_accounts.is_empty() {
+      "blocked".to_string()
+    } else {
+      "ready".to_string()
+    },
+    pool_source_path: source,
+    pool_revision: probe.revision,
+    entry_id: target.entry_id,
+    entry_fingerprint: target.fingerprint,
+    entry_display_name: target.display_name,
+    entry_health: Some(target.health),
+    eligible_accounts,
+    ineligible_accounts,
+    results,
+    affected_account_ids: all_diff.affected_account_ids,
+    baseline_confirmation_blocked,
+    error: None,
+  };
+  let data_dir = safe_updater::resolve_data_dir(&app)?;
+  proxy_gate_migration::save_report(&data_dir, &report)?;
+  Ok(report)
+}
+
+#[tauri::command]
+async fn execute_proxy_gate_account_migration(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  adapter: State<'_, ProxyGateAdapter>,
+  plan_id: String,
+  account_ids: Vec<String>,
+  webview: tauri::Webview,
+) -> Result<ProxyGateMigrationReport, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以执行 Proxy Gate 批量迁移".to_string());
+  }
+  if !cfg!(windows) {
+    return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
+  }
+  let _operation = proxy_gate_migration::try_acquire_operation()?;
+  let data_dir = safe_updater::resolve_data_dir(&app)?;
+  let mut report = proxy_gate_migration::load_report(&data_dir, Some(&plan_id))?
+    .ok_or_else(|| "MIGRATION_PLAN_NOT_FOUND: 批量迁移计划不存在或已失效".to_string())?;
+  let requested = proxy_gate_migration::validate_requested_account_ids(&report, &account_ids)?;
+  if requested.is_empty() {
+    return Err("当前计划没有待处理账号".to_string());
+  }
+  let adapter = adapter.inner().clone();
+  let probe_adapter = adapter.clone();
+  let source = report.pool_source_path.clone();
+  let probe = tokio::task::spawn_blocking(move || {
+    probe_adapter.probe_selected_pool_source(&source)
+  })
+  .await
+  .map_err(|error| format!("批量迁移计划校验任务中断：{error}"))??;
+  let target = probe
+    .entries
+    .iter()
+    .find(|entry| entry.entry_id == report.entry_id)
+    .ok_or_else(|| {
+      "MIGRATION_PLAN_INVALID: 目标入口已不在代理池，请重新生成预检计划".to_string()
+    })?;
+  if probe.revision != report.pool_revision
+    || target.fingerprint != report.entry_fingerprint
+  {
+    report.status = "invalid".to_string();
+    report.updated_at_ms = proxy_gate_migration::now_ms();
+    report.error =
+      Some("代理池或目标入口在计划生成后发生变化；未执行任何账号。".to_string());
+    proxy_gate_migration::save_report(&data_dir, &report)?;
+    return Err("MIGRATION_PLAN_INVALID: 代理池或目标入口已变化，请重新生成预检计划".to_string());
+  }
+  let manager = mgr.get_snapshot().await;
+  if !manager.conflicts.is_empty() {
+    return Err("MIGRATION_PLAN_INVALID: 出现 UUID 归属冲突，已停止批量迁移".to_string());
+  }
+  report.status = "running".to_string();
+  report.updated_at_ms = proxy_gate_migration::now_ms();
+  report.error = None;
+  proxy_gate_migration::save_report(&data_dir, &report)?;
+
+  for id in requested {
+    let Some(plan_account) = report
+      .eligible_accounts
+      .iter()
+      .find(|account| account.account_id == id)
+      .cloned()
+    else {
+      continue;
+    };
+    let result_index = report
+      .results
+      .iter()
+      .position(|result| result.account_id == id)
+      .ok_or_else(|| format!("MIGRATION_PLAN_INVALID: 缺少账号结果槽位：{id}"))?;
+    report.results[result_index].status = "running".to_string();
+    report.results[result_index].error = None;
+    proxy_gate_migration::save_report(&data_dir, &report)?;
+    let current_manager = mgr.get_snapshot().await;
+    let Some(account) = current_manager.accounts.into_iter().find(|account| {
+      account.provider_id.as_str() == plan_account.provider_id && account.uuid == plan_account.uuid
+    }) else {
+      report.results[result_index].status = "failed".to_string();
+      report.results[result_index].error = Some("账号在计划生成后已不存在".to_string());
+      report.updated_at_ms = proxy_gate_migration::now_ms();
+      proxy_gate_migration::save_report(&data_dir, &report)?;
+      continue;
+    };
+    let working_snapshot = adapter.snapshot();
+    let existing_assignment = working_snapshot
+      .assignments
+      .iter()
+      .find(|assignment| {
+        assignment.provider_id == plan_account.provider_id
+          && assignment.uuid == plan_account.uuid
+      })
+      .cloned();
+    if let Some(assignment) = existing_assignment.as_ref() {
+      if assignment.entry_id != report.entry_id
+        || assignment.fingerprint != report.entry_fingerprint
+        || !assignment.binding_valid
+      {
+        report.results[result_index].status = "failed".to_string();
+        report.results[result_index].error =
+          Some("账号在计划生成后出现其他或无效 Gate 绑定，已跳过".to_string());
+        report.updated_at_ms = proxy_gate_migration::now_ms();
+        proxy_gate_migration::save_report(&data_dir, &report)?;
+        continue;
+      }
+    }
+    if proxy_gate_migration::baseline_fingerprint(&account) != plan_account.baseline_fingerprint
+      && (existing_assignment.is_none() || !is_proxy_gate_endpoint(account.proxy_url.as_deref()))
+    {
+      report.results[result_index].status = "failed".to_string();
+      report.results[result_index].error =
+        Some("账号代理设置在计划生成后已变化，已跳过".to_string());
+      report.updated_at_ms = proxy_gate_migration::now_ms();
+      proxy_gate_migration::save_report(&data_dir, &report)?;
+      continue;
+    }
+
+    let assignment = if let Some(assignment) = existing_assignment {
+      assignment
+    } else {
+      let assign_adapter = adapter.clone();
+      let provider_id = plan_account.provider_id.clone();
+      let uuid = plan_account.uuid.clone();
+      let entry_id = report.entry_id.clone();
+      let source = report.pool_source_path.clone();
+      let revision = report.pool_revision.clone();
+      let fingerprint = report.entry_fingerprint.clone();
+      let assignment = tokio::task::spawn_blocking(move || {
+        assign_adapter.assign_for_migration(
+          &provider_id,
+          &uuid,
+          &entry_id,
+          &source,
+          &revision,
+          &fingerprint,
+        )
+      })
+      .await;
+      match assignment {
+        Ok(Ok(assignment)) => assignment,
+        Ok(Err(error)) => {
+          report.results[result_index].status = "failed".to_string();
+          report.results[result_index].error = Some(error);
+          report.updated_at_ms = proxy_gate_migration::now_ms();
+          proxy_gate_migration::save_report(&data_dir, &report)?;
+          continue;
+        }
+        Err(error) => {
+          report.results[result_index].status = "failed".to_string();
+          report.results[result_index].error =
+            Some(format!("批量迁移绑定任务中断：{error}"));
+          report.updated_at_ms = proxy_gate_migration::now_ms();
+          proxy_gate_migration::save_report(&data_dir, &report)?;
+          continue;
+        }
+      }
+    };
+    if assignment.entry_id != report.entry_id
+      || assignment.fingerprint != report.entry_fingerprint
+    {
+      let _ = adapter.unassign(&plan_account.provider_id, &plan_account.uuid);
+      report.results[result_index].status = "failed".to_string();
+      report.results[result_index].error =
+        Some("Gate 返回的入口与预检目标不一致，已回滚绑定".to_string());
+      report.updated_at_ms = proxy_gate_migration::now_ms();
+      proxy_gate_migration::save_report(&data_dir, &report)?;
+      continue;
+    }
+    if let Err(error) = adapter.preflight(&plan_account.provider_id, &plan_account.uuid) {
+      let rollback = adapter.unassign(&plan_account.provider_id, &plan_account.uuid);
+      report.results[result_index].status = "failed".to_string();
+      report.results[result_index].error = Some(match rollback {
+        Ok(()) => format!("Gate 预检失败，已回滚绑定：{error}"),
+        Err(rollback_error) => {
+          format!("Gate 预检失败：{error}；绑定回滚失败：{rollback_error}")
+        }
+      });
+      report.updated_at_ms = proxy_gate_migration::now_ms();
+      proxy_gate_migration::save_report(&data_dir, &report)?;
+      continue;
+    }
+    if let Err(error) = mgr
+      .update_account_settings(
+        &app,
+        &plan_account.provider_id,
+        &plan_account.uuid,
+        "",
+        Some(&assignment.endpoint),
+        None,
+        Some(""),
+        Some(""),
+        Some(false),
+      )
+      .await
+    {
+      let rollback = adapter.unassign(&plan_account.provider_id, &plan_account.uuid);
+      report.results[result_index].status = "failed".to_string();
+      report.results[result_index].error = Some(match rollback {
+        Ok(()) => format!("账号原子保存失败，已回滚 Gate 绑定：{error}"),
+        Err(rollback_error) => {
+          format!("账号原子保存失败：{error}；Gate 绑定回滚失败：{rollback_error}")
+        }
+      });
+      report.updated_at_ms = proxy_gate_migration::now_ms();
+      proxy_gate_migration::save_report(&data_dir, &report)?;
+      continue;
+    }
+    report.results[result_index].status = "migrated".to_string();
+    report.results[result_index].endpoint = Some(assignment.endpoint);
+    report.results[result_index].error = None;
+    report.updated_at_ms = proxy_gate_migration::now_ms();
+    proxy_gate_migration::save_report(&data_dir, &report)?;
+  }
+
+  let manager = mgr.get_snapshot().await;
+  let refs = manager
+    .accounts
+    .iter()
+    .map(|account| ProxyGateAccountRef {
+      account_id: proxy_gate_migration::account_id(account.provider_id.as_str(), &account.uuid),
+      proxy_url: account.proxy_url.clone(),
+    })
+    .collect::<Vec<_>>();
+  let diff = adapter.proxy_pool_diff(&refs);
+  report.affected_account_ids = diff.affected_account_ids;
+  report.baseline_confirmation_blocked = !report.affected_account_ids.is_empty();
+  report.status = proxy_gate_migration::refreshed_status(&report);
+  report.updated_at_ms = proxy_gate_migration::now_ms();
+  proxy_gate_migration::save_report(&data_dir, &report)?;
+  Ok(report)
+}
+
+#[tauri::command]
+async fn get_proxy_gate_account_migration(
+  app: AppHandle,
+  plan_id: Option<String>,
+  webview: tauri::Webview,
+) -> Result<Option<ProxyGateMigrationReport>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取 Proxy Gate 批量迁移状态".to_string());
+  }
+  let data_dir = safe_updater::resolve_data_dir(&app)?;
+  proxy_gate_migration::load_report(&data_dir, plan_id.as_deref())
 }
 
 #[tauri::command]
@@ -2849,6 +3204,9 @@ pub fn run() {
       probe_proxy_gate_setup,
       apply_proxy_gate_setup,
       diagnose_proxy_gate,
+      plan_proxy_gate_account_migration,
+      execute_proxy_gate_account_migration,
+      get_proxy_gate_account_migration,
       get_proxy_pool_diff,
       confirm_proxy_pool_revision,
       get_proxy_gate_status,

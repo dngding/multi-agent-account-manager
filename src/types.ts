@@ -313,6 +313,54 @@ export interface ProxyGateOrphanCleanupResult {
   message: string;
 }
 
+export interface ProxyGateMigrationAccount {
+  accountId: string;
+  providerId: ProviderId;
+  uuid: string;
+  alias: string;
+  currentMode: "gate" | "pool" | "manual" | "unassigned" | "conflict" | "orphan_binding";
+  baselineFingerprint: string;
+}
+
+export interface ProxyGateMigrationIssue {
+  accountId: string;
+  providerId: ProviderId;
+  uuid: string;
+  alias: string;
+  code: string;
+  detail: string;
+}
+
+export interface ProxyGateMigrationResult {
+  accountId: string;
+  providerId: ProviderId;
+  uuid: string;
+  alias: string;
+  status: "pending" | "running" | "migrated" | "failed";
+  endpoint?: string | null;
+  error?: string | null;
+}
+
+export interface ProxyGateMigrationReport {
+  schemaVersion: number;
+  planId: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  status: "ready" | "running" | "partial" | "completed" | "blocked" | "invalid";
+  poolSourcePath: string;
+  poolRevision: string;
+  entryId: string;
+  entryFingerprint: string;
+  entryDisplayName: string;
+  entryHealth?: string | null;
+  eligibleAccounts: ProxyGateMigrationAccount[];
+  ineligibleAccounts: ProxyGateMigrationIssue[];
+  results: ProxyGateMigrationResult[];
+  affectedAccountIds: string[];
+  baselineConfirmationBlocked: boolean;
+  error?: string | null;
+}
+
 export interface QuotaDetail {
   planLabel: string;
   planValue: string;

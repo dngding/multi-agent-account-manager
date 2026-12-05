@@ -40,6 +40,7 @@ import type {
   ProxyGateDiagnostics,
   ProxyGateExecutableCandidate,
   ProxyGateOrphanCleanupResult,
+  ProxyGateMigrationReport,
   ProxyGateProbeSnapshot,
   ProxyGateSetupSnapshot,
   ProxyGateSnapshot,
@@ -401,6 +402,18 @@ type ModalMode =
       generation: number;
       error?: string | null;
       notice?: string | null;
+      returnToSettings?: SettingsModal | null;
+    }
+  | {
+      kind: "proxy-gate-batch";
+      setup: ProxyGateSetupSnapshot | null;
+      gateSnapshot: ProxyGateSnapshot | null;
+      report: ProxyGateMigrationReport | null;
+      sourcePath: string;
+      entryId: string;
+      loading: boolean;
+      busy: null | "plan" | "execute" | "resume";
+      error?: string | null;
       returnToSettings?: SettingsModal | null;
     }
   | {
@@ -4894,6 +4907,50 @@ async function openProxyGateSetupModal(
   await loadProxyGateSetup(setupModal);
 }
 
+async function openProxyGateBatchMigrationModal(
+  returnToSettings: SettingsModal | null = null
+): Promise<void> {
+  const batchModal: Extract<ModalMode, { kind: "proxy-gate-batch" }> = {
+    kind: "proxy-gate-batch",
+    setup: null,
+    gateSnapshot: null,
+    report: null,
+    sourcePath: "",
+    entryId: "",
+    loading: true,
+    busy: null,
+    returnToSettings,
+  };
+  await setModal(batchModal);
+  const [setupResult, gateResult, reportResult] = await Promise.allSettled([
+    invoke<ProxyGateSetupSnapshot>("get_proxy_gate_setup"),
+    invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot"),
+    invoke<ProxyGateMigrationReport | null>(
+      "get_proxy_gate_account_migration",
+      {}
+    ),
+  ]);
+  if (modal !== batchModal) return;
+  batchModal.setup = setupResult.status === "fulfilled" ? setupResult.value : null;
+  batchModal.gateSnapshot =
+    gateResult.status === "fulfilled" ? gateResult.value : null;
+  batchModal.report =
+    reportResult.status === "fulfilled" ? reportResult.value : null;
+  if (batchModal.report) {
+    batchModal.sourcePath = batchModal.report.poolSourcePath;
+    batchModal.entryId = batchModal.report.entryId;
+  }
+  batchModal.loading = false;
+  batchModal.error = [setupResult, gateResult, reportResult]
+    .filter((result) => result.status === "rejected")
+    .map((result) =>
+      result.status === "rejected" ? String(result.reason) : ""
+    )
+    .filter(Boolean)
+    .join("；");
+  render();
+}
+
 async function probeProxyGateSetupSelection(
   setupModal: ProxyGateSetupModal
 ): Promise<void> {
@@ -5334,6 +5391,154 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function renderProxyGateBatchMigrationModal(): string {
+  if (modal.kind !== "proxy-gate-batch") return "";
+  const setup = modal.setup;
+  const report = modal.report;
+  const selectedSourcePath = modal.sourcePath;
+  const selectedEntryId = modal.entryId;
+  const entryOptions = [...(modal.gateSnapshot?.entries ?? [])].sort((left, right) => {
+    const rank = proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
+    return rank || left.entryId.localeCompare(right.entryId);
+  });
+  const poolOptions = [
+    ...(setup?.poolCandidates ?? []),
+    ...(setup?.selectedPoolPath &&
+    !(setup.poolCandidates ?? []).some(
+      (candidate) => candidate.path === setup.selectedPoolPath
+    )
+      ? [
+          {
+            path: setup.selectedPoolPath,
+            source: "当前已生效",
+            selected: true,
+            entryCount: null,
+            revision: null,
+            modifiedAtMs: null,
+            error: null,
+          },
+        ]
+      : []),
+  ];
+  const resultByAccount = new Map(
+    (report?.results ?? []).map((result) => [result.accountId, result])
+  );
+  const pending = report?.results.filter(
+    (result) =>
+      result.status === "pending" ||
+      result.status === "failed" ||
+      result.status === "running"
+  ) ?? [];
+  const retryable =
+    report?.results.filter(
+      (result) => result.status === "failed" || result.status === "running"
+    ) ?? [];
+  const eligibleRows =
+    report?.eligibleAccounts
+      .map((account) => {
+        const result = resultByAccount.get(account.accountId);
+        return `<div class="proxy-gate-diagnostics-item ${
+          result?.status === "failed"
+            ? "error"
+            : result?.status === "migrated"
+              ? "ok"
+              : "warning"
+        }">
+          <div class="proxy-gate-diagnostics-item-head">
+            <span>${escapeHtml(account.alias)} · ${escapeHtml(account.currentMode)}</span>
+            <code>${escapeHtml(result?.status ?? "pending")}</code>
+          </div>
+          <div class="proxy-gate-diagnostics-detail">${escapeHtml(account.accountId)}</div>
+          ${result?.endpoint ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(result.endpoint)}</div>` : ""}
+          ${result?.error ? `<div class="proxy-gate-diagnostics-hint">${escapeHtml(result.error)}</div>` : ""}
+        </div>`;
+      })
+      .join("") ?? "";
+  const ineligibleRows =
+    report?.ineligibleAccounts
+      .map(
+        (account) => `<div class="proxy-gate-diagnostics-item warning">
+          <div class="proxy-gate-diagnostics-item-head">
+            <span>${escapeHtml(account.alias)}</span>
+            <code>${escapeHtml(account.code)}</code>
+          </div>
+          <div class="proxy-gate-diagnostics-detail">${escapeHtml(account.detail)}</div>
+        </div>`
+      )
+      .join("") ?? "";
+  const checkedAt = report
+    ? new Date(report.updatedAtMs).toLocaleString("zh-CN", { hour12: false })
+    : "";
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+      <div class="modal-card settings-modal-card">
+        <div class="modal-title">${tHtml("旧账号批量迁移到 Proxy Gate")}</div>
+        <div class="modal-hint">${tHtml("先选择 Gate 当前已生效的代理池来源和目标入口。预检只检查账号和来源；执行时逐账号绑定、校验并原子保存，失败账号不会阻断其他账号。")}</div>
+        <label class="setting-row" for="proxy-gate-batch-source">
+          <span class="setting-label">${tHtml("代理池来源（必须明确选择）")}</span>
+          <select id="proxy-gate-batch-source" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
+            <option value="">${tHtml("请选择 sidecar.yaml")}</option>
+            ${poolOptions
+              .map(
+                (candidate) =>
+                  `<option value="${escapeHtml(candidate.path)}" ${candidate.path === selectedSourcePath ? "selected" : ""}>${escapeHtml(candidate.path)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <label class="setting-row" for="proxy-gate-batch-entry">
+          <span class="setting-label">${tHtml("迁移目标入口（必须明确选择）")}</span>
+          <select id="proxy-gate-batch-entry" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
+            <option value="">${tHtml("请选择 Proxy Gate 入口")}</option>
+            ${entryOptions
+              .map(
+                (entry) =>
+                  `<option value="${escapeHtml(entry.entryId)}" ${entry.entryId === selectedEntryId ? "selected" : ""}>${escapeHtml(entry.displayName)} · ${escapeHtml(proxyGateHealthText(entry.health, entry.latencyMs))}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <div class="modal-footer">
+          <button id="proxy-gate-batch-plan" class="btn primary" type="button" ${modal.busy || !selectedSourcePath || !selectedEntryId ? "disabled" : ""}>${modal.busy === "plan" ? t("检查中...") : t("生成预检报告")}</button>
+        </div>
+        ${
+          report
+            ? `<div class="proxy-gate-diagnostics ${
+                report.status === "invalid"
+                  ? "error"
+                  : report.status === "completed"
+                    ? "ok"
+                    : "warning"
+              }">
+              <div class="proxy-gate-diagnostics-summary">
+                <div class="proxy-gate-diagnostics-title">${tHtml("计划 ID：{0}", report.planId)}</div>
+                <div class="proxy-gate-diagnostics-meta">${escapeHtml(checkedAt)} · revision ${escapeHtml(report.poolRevision)}</div>
+              </div>
+              <div class="proxy-gate-diagnostics-metrics">
+                <span>${tHtml("可迁移 {0}", report.eligibleAccounts.length)}</span>
+                <span>${tHtml("不可迁移 {0}", report.ineligibleAccounts.length)}</span>
+                <span>${tHtml("已迁移 {0}", report.results.filter((result) => result.status === "migrated").length)}</span>
+                <span>${tHtml("失败 {0}", report.results.filter((result) => result.status === "failed").length)}</span>
+              </div>
+              ${report.error ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(report.error)}</div>` : ""}
+              ${eligibleRows ? `<div class="proxy-gate-diagnostics-list">${eligibleRows}</div>` : ""}
+              ${ineligibleRows ? `<div class="proxy-gate-diagnostics-list">${ineligibleRows}</div>` : ""}
+              <div class="proxy-gate-diagnostics-hint">${report.baselineConfirmationBlocked ? t("仍有 {0} 个周更受影响账号；不会自动确认代理池基线。", report.affectedAccountIds.length) : t("迁移工具不会自动确认代理池基线；请核对周更摘要后手动确认。")}</div>
+              <div class="modal-footer">
+                <button id="proxy-gate-batch-execute" class="btn primary" type="button" ${modal.busy || pending.length === 0 ? "disabled" : ""}>${modal.busy === "execute" ? t("迁移中...") : t("执行全部可迁移账号")}</button>
+                <button id="proxy-gate-batch-resume" class="btn" type="button" ${modal.busy || retryable.length === 0 ? "disabled" : ""}>${modal.busy === "resume" ? t("重试中...") : t("只重试失败账号")}</button>
+              </div>
+            </div>`
+            : ""
+        }
+        ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+        <div class="modal-footer">
+          <button id="modal-cancel-btn" class="btn" type="button" ${modal.busy ? "disabled" : ""}>${tHtml("关闭")}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
@@ -5342,6 +5547,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "proxy-gate-setup") {
     return renderProxyGateSetupModal();
+  }
+  if (modal.kind === "proxy-gate-batch") {
+    return renderProxyGateBatchMigrationModal();
   }
   if (modal.kind === "community") {
     const info = modal.data;
@@ -5819,7 +6027,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="setting-field">
             <div class="setting-field-head">
               <span class="modal-desc">Proxy Gate 本地隔离网关</span>
-              <button id="settings-open-proxy-gate-setup-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>配置向导</button>
+              <span>
+                <button id="settings-open-proxy-gate-batch-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>批量迁移</button>
+                <button id="settings-open-proxy-gate-setup-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>配置向导</button>
+              </span>
             </div>
             <div class="modal-hint">选择 Gate 程序与机场订阅生成的 sidecar.yaml；可检测、排序并确认周更差异。</div>
           </div>
@@ -12526,6 +12737,113 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const returnToSettings = modal.kind === "settings" ? modal : null;
       void openProxyGateSetupModal(returnToSettings);
     });
+  document
+    .querySelector("#settings-open-proxy-gate-batch-btn")
+    ?.addEventListener("click", () => {
+      const returnToSettings = modal.kind === "settings" ? modal : null;
+      void openProxyGateBatchMigrationModal(returnToSettings);
+    });
+
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-batch-source")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-batch" || modal.busy) return;
+      modal.sourcePath = (event.currentTarget as HTMLSelectElement).value;
+      modal.report = null;
+      modal.error = null;
+      render();
+    });
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-batch-entry")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-batch" || modal.busy) return;
+      modal.entryId = (event.currentTarget as HTMLSelectElement).value;
+      modal.report = null;
+      modal.error = null;
+      render();
+    });
+  document
+    .querySelector("#proxy-gate-batch-plan")
+    ?.addEventListener("click", async () => {
+      const currentModal = modal;
+      if (
+        currentModal.kind !== "proxy-gate-batch" ||
+        currentModal.busy ||
+        !currentModal.sourcePath ||
+        !currentModal.entryId
+      ) {
+        return;
+      }
+      currentModal.busy = "plan";
+      currentModal.error = null;
+      render();
+      try {
+        currentModal.report = await invoke<ProxyGateMigrationReport>(
+          "plan_proxy_gate_account_migration",
+          {
+            poolSourcePath: currentModal.sourcePath,
+            entryId: currentModal.entryId,
+          }
+        );
+      } catch (error) {
+        currentModal.error = String(error);
+      } finally {
+        currentModal.busy = null;
+        if (modal === currentModal) render();
+      }
+    });
+  const runBatchMigration = async (mode: "execute" | "resume") => {
+    const currentModal = modal;
+    if (
+      currentModal.kind !== "proxy-gate-batch" ||
+      currentModal.busy ||
+      !currentModal.report
+    ) {
+      return;
+    }
+    const ids =
+      mode === "resume"
+        ? currentModal.report.results
+            .filter(
+              (result) =>
+                result.status === "failed" || result.status === "running"
+            )
+            .map((result) => result.accountId)
+        : currentModal.report.results
+            .filter(
+              (result) =>
+                result.status === "pending" ||
+                result.status === "failed" ||
+                result.status === "running"
+            )
+            .map((result) => result.accountId);
+    if (ids.length === 0) return;
+    currentModal.busy = mode;
+    currentModal.error = null;
+    render();
+    try {
+      currentModal.report =
+        await invoke<ProxyGateMigrationReport>(
+          "execute_proxy_gate_account_migration",
+          {
+            planId: currentModal.report.planId,
+            accountIds: ids,
+          }
+        );
+      snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+    } catch (error) {
+      currentModal.error = String(error);
+    } finally {
+      currentModal.busy = null;
+      if (modal === currentModal) render();
+    }
+  };
+  document
+    .querySelector("#proxy-gate-batch-execute")
+    ?.addEventListener("click", () => void runBatchMigration("execute"));
+  document
+    .querySelector("#proxy-gate-batch-resume")
+    ?.addEventListener("click", () => void runBatchMigration("resume"));
 
   document
     .querySelector<HTMLSelectElement>("#proxy-gate-setup-exe")

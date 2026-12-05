@@ -931,6 +931,38 @@ impl ProxyGateAdapter {
     snapshot
   }
 
+  pub fn probe_selected_pool_source(
+    &self,
+    raw_source_path: &str,
+  ) -> Result<ProxyGateProbeSnapshot, String> {
+    let source = normalized_file(raw_source_path)?;
+    let snapshot = self.snapshot();
+    if !snapshot.available {
+      return Err(snapshot
+        .error
+        .unwrap_or_else(|| "Proxy Gate 当前不可用".to_string()));
+    }
+    let selected = snapshot
+      .pool_path
+      .as_deref()
+      .ok_or_else(|| "PROXY_GATE_SOURCE_NOT_SELECTED: 请先在配置向导中明确选择代理池来源".to_string())?;
+    if !same_path(selected, source.to_string_lossy().as_ref()) {
+      return Err(
+        "PROXY_GATE_SOURCE_NOT_ACTIVE: 批量迁移来源必须与 Gate 当前已生效的 sidecar.yaml 一致；请先应用配置向导"
+          .to_string(),
+      );
+    }
+    let parsed = probe_pool_with_exe(&self.exe_path(), &source, &self.data_dir)?;
+    let mut probe = ProxyGateProbeSnapshot {
+      available: false,
+      error: None,
+      revision: String::new(),
+      entries: Vec::new(),
+    };
+    apply_probe_output(&mut probe, parsed);
+    Ok(probe)
+  }
+
   pub fn is_running(&self) -> bool {
     self.live_descriptor().is_ok()
   }
@@ -1766,6 +1798,63 @@ impl ProxyGateAdapter {
     entry_id: &str,
   ) -> Result<ProxyGateAssignment, String> {
     let _operation = self.lock_operation()?;
+    self.start_locked()?;
+    let descriptor = self.require_live_descriptor()?;
+    self.assign_with_descriptor(&descriptor, provider_id, uuid, entry_id, None)
+  }
+
+  pub fn assign_for_migration(
+    &self,
+    provider_id: &str,
+    uuid: &str,
+    entry_id: &str,
+    expected_pool_source_path: &str,
+    expected_pool_revision: &str,
+    expected_target_fingerprint: &str,
+  ) -> Result<ProxyGateAssignment, String> {
+    let _operation = self.lock_operation()?;
+    let source = normalized_file(expected_pool_source_path)?;
+    let config = read_config(&self.config_path())?;
+    let Some(configured_source) = config.pool_path.as_deref() else {
+      return Err(
+        "PROXY_GATE_SOURCE_NOT_SELECTED: 请先在配置向导中明确选择代理池来源".to_string(),
+      );
+    };
+    if !same_path(
+      configured_source.to_string_lossy().as_ref(),
+      source.to_string_lossy().as_ref(),
+    ) {
+      return Err(
+        "PROXY_GATE_SOURCE_CHANGED: Gate 当前生效的代理池来源已变化，请重新生成预检计划"
+          .to_string(),
+      );
+    }
+    let account_id = gate_account_id(provider_id, uuid);
+    if config
+      .assignments
+      .iter()
+      .any(|assignment| assignment.account_id == account_id)
+    {
+      return Err(
+        "PROXY_GATE_BINDING_EXISTS: 账号在计划生成后已有 Gate 绑定，请重新诊断".to_string(),
+      );
+    }
+    let inspected = inspect_pool_with_exe(&self.exe_path(), &source)?;
+    if inspected.revision != expected_pool_revision {
+      return Err(
+        "PROXY_POOL_REVISION_CHANGED: 代理池 revision 已变化，请重新生成预检计划".to_string(),
+      );
+    }
+    let target = inspected
+      .entries
+      .iter()
+      .find(|entry| entry.id == entry_id)
+      .ok_or_else(|| "PROXY_GATE_ENTRY_MISSING: 目标入口已不在当前代理池".to_string())?;
+    if target.fingerprint != expected_target_fingerprint {
+      return Err(
+        "PROXY_GATE_ENTRY_CHANGED: 目标入口 fingerprint 已变化，请重新生成预检计划".to_string(),
+      );
+    }
     self.start_locked()?;
     let descriptor = self.require_live_descriptor()?;
     self.assign_with_descriptor(&descriptor, provider_id, uuid, entry_id, None)

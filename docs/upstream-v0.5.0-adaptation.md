@@ -49,6 +49,7 @@ Proxy Gate 继续作为独立 sidecar：
 - [x] Windows Gate 代理上游断线后的 health=unavailable、新连接 503 和旧连接关闭
 - [x] 启动、重新聚焦和最长每 6 小时的代理池周更自动巡检与持久提醒
 - [x] 上游基线、漂移报告、隔离同步 worktree、本地验证和每周自动检查工具链
+- [x] 旧账号批量预检、明确来源/入口选择、逐账号回滚与按 accountId 恢复
 
 ## 4. 关键入口
 
@@ -73,15 +74,18 @@ Proxy Gate 继续作为独立 sidecar：
 - `confirm_proxy_pool_revision`
 - `rebind_proxy_gate_account`
 - `cleanup_orphan_proxy_gate_binding`
+- `plan_proxy_gate_account_migration`
+- `execute_proxy_gate_account_migration`
+- `get_proxy_gate_account_migration`
 - `list_update_backups`
 - `verify_update_backup`
 - `schedule_update_restore`
 
-## 5. 尚未完成
+## 5. 功能与验收状态
 
-- [ ] 旧账号首次迁移到 Gate 时的批量预检报告和分批重绑工具
+- [x] 旧账号首次迁移到 Gate 时的批量预检报告和分批重绑工具
 - [x] 孤立绑定的人工确认、实例/绑定前置条件校验和幂等清理操作
-- [ ] 更新 manifest 签名和独立更新助手的二进制自动回滚
+- [x] 更新 manifest 签名和独立更新助手的二进制自动回滚
 - [ ] 安装器退出码、首次启动和新版本健康检查的自动化端到端测试
 - [ ] 当前分支在隔离 Windows 数据目录中的完整实机验收
 - [x] Android `PROXY_OVERRIDE` fail-closed 打开流程：仅在代理确认后加载/恢复，能力缺失、格式错误或异常时阻止会话
