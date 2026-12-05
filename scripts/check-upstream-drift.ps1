@@ -219,10 +219,10 @@ if (-not $SkipFetch) {
             }
         }
     )
-    $tags = Get-StableTagObjects -TagNames $remoteTagNames
+    $tags = @(Get-StableTagObjects -TagNames $remoteTagNames)
 } else {
     $localTagResult = Invoke-Git -Arguments @("tag", "--list", "v*")
-    $tags = Get-StableTagObjects -TagNames $localTagResult.Output
+    $tags = @(Get-StableTagObjects -TagNames $localTagResult.Output)
 }
 
 if ($tags.Count -eq 0) {
