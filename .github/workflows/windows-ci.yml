@@ -45,6 +45,24 @@ jobs:
       - name: Validate upstream sync tooling
         shell: powershell
         run: |
+          $toolScripts = @(
+            "scripts/check-upstream-drift.ps1",
+            "scripts/sync-upstream.ps1",
+            "scripts/build-adapted-release.ps1",
+            "scripts/install-upstream-drift-task.ps1"
+          )
+          foreach ($script in $toolScripts) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -ne 0) {
+              throw "$script has PowerShell parse errors"
+            }
+          }
           $baseline = Get-Content upstream-baseline.json -Raw | ConvertFrom-Json
           ./scripts/check-upstream-drift.ps1 `
             -TargetTag $baseline.upstream.tag `

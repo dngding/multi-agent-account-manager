@@ -93,6 +93,20 @@
 基线重新追平后，下一次成功检查会自动关闭这个跟踪 issue。没有新版本时只保留成功
 运行记录，不创建 issue。修改脚本、基线或 workflow 的推送也会立即触发一次检查。
 
+如果 fork 被 GitHub 平台限制 Actions，API 会显示 422
+`Actions has been disabled for this repository`。这种限制不能靠修改 workflow 或仓库
+权限恢复。可以用本机 Windows 任务作为回退：
+
+```powershell
+.\scripts\install-upstream-drift-task.ps1 -Action Install
+.\scripts\install-upstream-drift-task.ps1 -Action Status
+.\scripts\install-upstream-drift-task.ps1 -Action RunNow
+.\scripts\install-upstream-drift-task.ps1 -Action Uninstall
+```
+
+任务默认每周一本地时间 `11:17` 以隐藏窗口运行，报告写入
+`.upstream-drift/latest/`。该辅助脚本只会在明确执行 `Install` 时创建当前用户任务。
+
 ## 安全边界
 
 - 只 fetch 固定原作者 HTTPS 仓库，不执行上游代码；
