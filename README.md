@@ -262,7 +262,7 @@
    - 依赖系统内置的 Microsoft Edge WebView2 Runtime。Windows 11 默认已自带；部分精简版或老旧 Windows 10 若首次打开空白或无法启动，请前往 [Microsoft Edge WebView2 官方下载页](https://developer.microsoft.com/microsoft-edge/webview2/) 安装「常青独立安装程序（x64）」。
 4. **安装权限与数据保留**：
    - 如安装到受系统保护目录需通过 UAC 授权。账号配置与各账号独立 WebView2 数据目录均保存在 `%APPDATA%\com.ldjx.accountmanager\`，覆盖安装或应用内更新均不会清除已有登录状态。
-   - Windows 应用内更新会在 `%APPDATA%\com.ldjx.accountmanager\update-backups\pre-update-*` 备份当前叠号、Proxy Gate、账号索引和 Gate 配置。更新弹窗可列出最近 3 份备份并选择“安排恢复并退出”；叠号会停止 Gate 后自动退出，下次启动时在 SessionManager 与 Gate 初始化前恢复账号、Gate 配置、代理池来源、代理池周更基线、站点适配和 Gate 程序。恢复会先校验全部文件、暂存全部新文件，再逐个原子替换；中途失败会按相反顺序回滚。待恢复计划记录 Gate 原先是否运行，恢复失败会阻断启动；只有 Gate 运行状态处理完成后才删除计划。失败现场写入 `%APPDATA%\com.ldjx.accountmanager\.restore-transaction-*`。主程序文件已备份，但运行中的主程序不能自行替换，完整二进制回滚仍需独立更新助手。WebView2 profile 不在备份范围内，也不会由安装器主动清除。
+   - Windows 应用内更新会校验 Ed25519 签名清单与安装包 SHA-256，并在 `%APPDATA%\com.ldjx.accountmanager\update-backups\pre-update-*` 备份当前叠号、Proxy Gate、账号索引和 Gate 配置。临时独立助手会在主进程退出后停止 Gate、运行安装器、检查安装退出码和新版本首次启动；失败时恢复备份数据并原子回滚主程序。签名、助手状态机和验收边界见 [更新安全加固](docs/updater-hardening.md)。WebView2 profile 不在备份范围内，也不会由安装器主动清除。
 
 5. **Proxy Gate 首次配置**：
    - 在叠号左下角打开 **设置 → Proxy Gate 账号网络隔离 → 打开配置向导**。

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 #[cfg(desktop)]
 use tauri::Emitter;
 use url::Url;
@@ -11,6 +11,12 @@ const LATEST_MANIFEST_URL: &str =
 const GITHUB_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str = "https://github.com/ldjx7/multi-agent-account-manager/releases";
+const SIGNED_MANIFEST_SCHEMA_VERSION: u32 = 2;
+const MAX_SIGNED_MANIFEST_BYTES: usize = 1024 * 1024;
+const UPDATE_PUBLIC_KEY_B64: &str = match option_env!("MAAM_UPDATE_PUBLIC_KEY") {
+  Some(value) => value,
+  None => "",
+};
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -47,6 +53,7 @@ pub struct UpdateCheckResult {
   pub filename: Option<String>,
   pub size: Option<u64>,
   pub release_page_url: String,
+  pub signed_manifest: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,6 +63,7 @@ pub struct InstallUpdateRequest {
   pub download_url: String,
   pub sha256: Option<String>,
   pub filename: Option<String>,
+  pub signed_manifest: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +97,14 @@ struct LatestManifest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SignedLatestManifest {
+  schema_version: u32,
+  signed: String,
+  signature: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct LatestPlatformAsset {
   url: String,
   #[serde(default)]
@@ -108,17 +124,6 @@ struct GithubRelease {
   published_at: Option<String>,
   #[serde(default)]
   html_url: Option<String>,
-  #[serde(default)]
-  assets: Vec<GithubAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GithubAsset {
-  name: String,
-  browser_download_url: String,
-  size: u64,
-  #[serde(default)]
-  digest: Option<String>,
 }
 
 fn clean_version(raw: &str) -> &str {
@@ -229,44 +234,6 @@ fn default_filename_for_platform(version: &str, url: &str) -> String {
   }
 }
 
-fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<&'a GithubAsset> {
-  match platform {
-    "macos" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with(".app.tar.gz"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
-      }),
-    "windows" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-      }),
-    "android" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-release.apk"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
-      }),
-    "ios" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-ios-unsigned.ipa"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".ipa"))
-      }),
-    _ => None,
-  }
-}
-
 fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
   let clean = raw?.trim();
   if clean.is_empty() {
@@ -282,6 +249,50 @@ fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
   } else {
     None
   }
+}
+
+fn verify_signed_latest_manifest(
+  body: &str,
+  public_key_b64: &str,
+) -> Result<LatestManifest, String> {
+  use base64::Engine as _;
+  use ring::signature::{UnparsedPublicKey, ED25519};
+
+  if body.len() > MAX_SIGNED_MANIFEST_BYTES {
+    return Err("签名更新清单超过允许大小".to_string());
+  }
+  let envelope: SignedLatestManifest =
+    serde_json::from_str(body).map_err(|error| format!("解析签名更新清单失败: {error}"))?;
+  if envelope.schema_version != SIGNED_MANIFEST_SCHEMA_VERSION {
+    return Err(format!(
+      "不支持的签名更新清单版本: {}",
+      envelope.schema_version
+    ));
+  }
+  if public_key_b64.trim().is_empty() {
+    return Err("当前构建未内置更新签名公钥，已拒绝自动更新".to_string());
+  }
+
+  let payload = base64::engine::general_purpose::STANDARD
+    .decode(envelope.signed.trim())
+    .map_err(|_| "签名更新清单载荷编码无效".to_string())?;
+  if payload.len() > MAX_SIGNED_MANIFEST_BYTES {
+    return Err("签名更新清单载荷超过允许大小".to_string());
+  }
+  let signature = base64::engine::general_purpose::STANDARD
+    .decode(envelope.signature.trim())
+    .map_err(|_| "更新清单签名编码无效".to_string())?;
+  let public_key = base64::engine::general_purpose::STANDARD
+    .decode(public_key_b64.trim())
+    .map_err(|_| "内置更新公钥编码无效".to_string())?;
+  if public_key.len() != 32 || signature.len() != 64 {
+    return Err("更新签名公钥或签名长度无效".to_string());
+  }
+
+  UnparsedPublicKey::new(&ED25519, public_key)
+    .verify(&payload, &signature)
+    .map_err(|_| "更新清单签名校验失败，已拒绝自动更新".to_string())?;
+  serde_json::from_slice(&payload).map_err(|error| format!("解析签名更新数据失败: {error}"))
 }
 
 fn build_http_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -343,29 +354,29 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   )
   .await
   {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      let latest_version = clean_version(&manifest.version).to_string();
-      let asset = manifest.platforms.get(platform_key);
-      let has_update = is_newer_version(&current_version, &latest_version);
-      return Ok(UpdateCheckResult {
-        current_version,
-        latest_version: if latest_version.is_empty() {
-          app.package_info().version.to_string()
-        } else {
-          latest_version
-        },
-        has_update,
-        release_notes: manifest.notes,
-        pub_date: manifest.pub_date,
-        download_url: asset.map(|a| a.url.clone()),
-        sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
-        filename: asset.and_then(|a| a.filename.clone()),
-        size: asset.and_then(|a| a.size),
-        release_page_url: manifest
-          .release_page_url
-          .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-      });
-    }
+    let manifest = verify_signed_latest_manifest(&body, UPDATE_PUBLIC_KEY_B64)?;
+    let latest_version = clean_version(&manifest.version).to_string();
+    let asset = manifest.platforms.get(platform_key);
+    let has_update = is_newer_version(&current_version, &latest_version);
+    return Ok(UpdateCheckResult {
+      current_version,
+      latest_version: if latest_version.is_empty() {
+        app.package_info().version.to_string()
+      } else {
+        latest_version
+      },
+      has_update,
+      release_notes: manifest.notes,
+      pub_date: manifest.pub_date,
+      download_url: asset.map(|a| a.url.clone()),
+      sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
+      filename: asset.and_then(|a| a.filename.clone()),
+      size: asset.and_then(|a| a.size),
+      release_page_url: manifest
+        .release_page_url
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+      signed_manifest: Some(body),
+    });
   }
 
   let (status, body) = fetch_text_with_status(
@@ -388,6 +399,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       filename: None,
       size: None,
       release_page_url: RELEASES_PAGE_URL.to_string(),
+      signed_manifest: None,
     });
   }
 
@@ -399,8 +411,6 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
   let latest_version = clean_version(&release.tag_name).to_string();
   let has_update = is_newer_version(&current_version, &latest_version);
-  let asset = select_github_asset(&release.assets, platform_key);
-
   Ok(UpdateCheckResult {
     current_version: current_version.clone(),
     latest_version: if latest_version.is_empty() {
@@ -411,13 +421,14 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     has_update,
     release_notes: release.body.unwrap_or_default(),
     pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
-    filename: asset.map(|a| a.name.clone()),
-    size: asset.map(|a| a.size),
+    download_url: None,
+    sha256: None,
+    filename: None,
+    size: None,
     release_page_url: release
       .html_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    signed_manifest: None,
   })
 }
 
@@ -806,6 +817,7 @@ async fn install_windows_update(
   app: &AppHandle,
   dest_path: &std::path::Path,
   downloaded: u64,
+  target_version: &str,
 ) -> Result<InstallUpdateOutcome, String> {
   let lower_name = dest_path
     .file_name()
@@ -825,12 +837,27 @@ async fn install_windows_update(
     "正在启动安装程序...",
   );
 
-  std::process::Command::new(dest_path)
-    .args(["/P", "/UPDATE", "/R"])
-    .spawn()
-    .map_err(|e| format!("启动安装程序失败: {e}"))?;
+  let data_dir = crate::safe_updater::resolve_data_dir(app)?;
+  let backup = crate::safe_updater::prepare_update_backup(app, target_version)?;
+  let gate_was_running = app
+    .state::<crate::proxy_gate_adapter::ProxyGateAdapter>()
+    .is_running();
+  let cache_dir = app
+    .path()
+    .app_cache_dir()
+    .map_err(|error| format!("获取更新缓存目录失败: {error}"))?;
+  let current_version = app.package_info().version.to_string();
+  crate::update_helper::launch_update_helper(
+    &cache_dir,
+    dest_path,
+    &data_dir,
+    &backup.backup_id,
+    &current_version,
+    target_version,
+    gate_was_running,
+  )?;
 
-  let msg = "已启动安装程序，正在退出并完成替换...";
+  let msg = "独立更新助手已接管：叠号退出后将停止 Gate、运行安装器并执行首次启动体检";
   emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
 
   let app_clone = app.clone();
@@ -851,6 +878,22 @@ pub async fn download_and_install_update(
 ) -> Result<InstallUpdateOutcome, String> {
   let validated_url = validate_download_url(&req.download_url)?;
   let _guard = UpdateLockGuard::try_acquire()?;
+  let expected_sha256 = extract_sha256_digest(req.sha256.as_deref())
+    .ok_or_else(|| "更新清单未提供有效 SHA-256，已拒绝安装".to_string())?;
+  let manifest = verify_signed_latest_manifest(&req.signed_manifest, UPDATE_PUBLIC_KEY_B64)?;
+  if clean_version(&manifest.version) != clean_version(&req.version) {
+    return Err("安装请求版本与签名更新清单不一致".to_string());
+  }
+  let platform_asset = manifest
+    .platforms
+    .get(crate::platform::current_platform_name())
+    .ok_or_else(|| "签名更新清单没有当前平台安装包".to_string())?;
+  if platform_asset.url != req.download_url
+    || extract_sha256_digest(platform_asset.sha256.as_deref()).as_deref()
+      != Some(expected_sha256.as_str())
+  {
+    return Err("安装请求与签名更新清单不一致".to_string());
+  }
   let current_version = app.package_info().version.to_string();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
   let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
@@ -914,7 +957,7 @@ pub async fn download_and_install_update(
 
     #[cfg(windows)]
     {
-      match install_windows_update(app, &dest_path, downloaded).await {
+      match install_windows_update(app, &dest_path, downloaded, &req.version).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
           emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
@@ -933,6 +976,46 @@ pub async fn download_and_install_update(
         message: msg.to_string(),
       })
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const TEST_PUBLIC_KEY: &str = "Q+Qu599aoYMvKyn0ZeXIr8wM6UxrlJEjabc4Mrb+6Uk=";
+  const TEST_SIGNED: &str = "eyJ2ZXJzaW9uIjoiMC41LjEiLCJub3RlcyI6InNpZ25lZCBmaXh0dXJlIiwicHViRGF0ZSI6IjIwMjYtMTItMDVUMDA6MDA6MDBaIiwicmVsZWFzZVBhZ2VVcmwiOiJodHRwczovL2dpdGh1Yi5jb20vZXhhbXBsZS9yZWxlYXNlcy90YWcvdjAuNS4xIiwicGxhdGZvcm1zIjp7IndpbmRvd3MiOnsidXJsIjoiaHR0cHM6Ly9naXRodWIuY29tL2V4YW1wbGUvcmVsZWFzZXMvZG93bmxvYWQvdjAuNS4xL3NldHVwLmV4ZSIsInNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJmaWxlbmFtZSI6InNldHVwLmV4ZSIsInNpemUiOjEyM319fQ==";
+  const TEST_SIGNATURE: &str = "f30sY2Jalv+4tm3iVAHxa8f45zIIpeqROb32uLkDQ+e2w3QEGEXlUodts3LjRNZsO5g0iCGeBTczadWgd06rDA==";
+
+  fn signed_envelope(signed: &str, signature: &str) -> String {
+    serde_json::json!({
+      "schemaVersion": SIGNED_MANIFEST_SCHEMA_VERSION,
+      "signed": signed,
+      "signature": signature
+    })
+    .to_string()
+  }
+
+  #[test]
+  fn accepts_a_valid_signed_update_manifest() {
+    let body = signed_envelope(TEST_SIGNED, TEST_SIGNATURE);
+    let manifest = verify_signed_latest_manifest(&body, TEST_PUBLIC_KEY).unwrap();
+    assert_eq!(manifest.version, "0.5.1");
+    assert_eq!(manifest.platforms["windows"].size, Some(123));
+  }
+
+  #[test]
+  fn rejects_tampered_or_missing_signatures() {
+    let body = signed_envelope(TEST_SIGNED, TEST_SIGNATURE);
+    assert!(verify_signed_latest_manifest(&body, "").is_err());
+    assert!(verify_signed_latest_manifest(&body, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+    assert!(verify_signed_latest_manifest(TEST_SIGNED, TEST_PUBLIC_KEY).is_err());
+  }
+
+  #[test]
+  fn install_requires_a_sha256_digest() {
+    assert!(extract_sha256_digest(None).is_none());
+    assert!(extract_sha256_digest(Some("not-a-hash")).is_none());
   }
 }
 

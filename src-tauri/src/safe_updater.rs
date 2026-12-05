@@ -296,7 +296,7 @@ impl SafeUpdater {
     Ok(verified)
   }
 
-  fn restore_backup(&self, backup_id: &str) -> Result<UpdateRestoreOutcome, String> {
+  pub(crate) fn restore_backup(&self, backup_id: &str) -> Result<UpdateRestoreOutcome, String> {
     let backup_dir = self.backup_root().join(backup_id);
     let manifest = read_manifest(&backup_dir, backup_id)?;
     let skipped_files = {
@@ -376,6 +376,53 @@ impl SafeUpdater {
       restored_files,
       skipped_files,
       gate_was_running: false,
+    })
+  }
+
+  pub(crate) fn restore_application_binary(
+    &self,
+    backup_id: &str,
+    destination: &Path,
+  ) -> Result<(), String> {
+    validate_backup_id(backup_id)?;
+    if !destination.is_absolute() {
+      return Err("主程序回滚目标必须是绝对路径".to_string());
+    }
+    let backup_dir = self.backup_root().join(backup_id);
+    let manifest = read_manifest(&backup_dir, backup_id)?;
+    verify_manifest_files(&backup_dir, &manifest)?;
+    let application = manifest
+      .files
+      .iter()
+      .find(|file| file.kind == "application")
+      .ok_or_else(|| "更新备份中没有主程序文件".to_string())?;
+    validate_stored_file_name(&application.file_name)?;
+    let source = backup_dir.join("files").join(&application.file_name);
+    reject_symlink(&source)?;
+    let incoming = restore_temporary_path(
+      destination,
+      &Uuid::new_v4().simple().to_string(),
+      "helper-rollback",
+    )?;
+    remove_file_if_present(&incoming)?;
+    if let Err(error) = copy_file_synced(&source, &incoming) {
+      let _ = fs::remove_file(&incoming);
+      return Err(error);
+    }
+    let actual = match compute_file_sha256_hex(&incoming) {
+      Ok(actual) => actual,
+      Err(error) => {
+        let _ = fs::remove_file(&incoming);
+        return Err(error);
+      }
+    };
+    if !actual.eq_ignore_ascii_case(&application.sha256) {
+      let _ = fs::remove_file(&incoming);
+      return Err("主程序回滚暂存文件 SHA-256 不匹配".to_string());
+    }
+    replace_file_atomic(&incoming, destination).map_err(|error| {
+      let _ = fs::remove_file(&incoming);
+      format!("原子替换主程序失败: {error}")
     })
   }
 
@@ -1042,6 +1089,10 @@ fn validate_backup_id(backup_id: &str) -> Result<(), String> {
   Ok(())
 }
 
+pub(crate) fn validate_backup_id_for_helper(backup_id: &str) -> Result<(), String> {
+  validate_backup_id(backup_id)
+}
+
 fn validate_stored_file_name(file_name: &str) -> Result<(), String> {
   let mut components = Path::new(file_name).components();
   let first = components.next();
@@ -1177,6 +1228,28 @@ mod tests {
       fs::read_to_string(root.join("accounts.json")).unwrap(),
       "before"
     );
+    let _ = fs::remove_dir_all(root);
+  }
+
+  #[test]
+  fn helper_can_restore_the_application_binary_from_a_verified_backup() {
+    let root = temp_root("restore-application");
+    fs::write(root.join("accounts.json"), "accounts-before").unwrap();
+    let updater = SafeUpdater::new(root.clone());
+    let info = updater.create_backup("0.5.0", "0.5.1").unwrap();
+    let backup = updater
+      .verify_backup(&info.backup_id)
+      .unwrap()
+      .files
+      .into_iter()
+      .find(|file| file.kind == "application")
+      .unwrap();
+    let destination = root.join("installed-app.exe");
+    fs::write(&destination, "new-version").unwrap();
+    updater
+      .restore_application_binary(&info.backup_id, &destination)
+      .unwrap();
+    assert_eq!(compute_file_sha256_hex(&destination).unwrap(), backup.sha256);
     let _ = fs::remove_dir_all(root);
   }
 

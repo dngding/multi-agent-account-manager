@@ -15,6 +15,7 @@ mod singbox_sidecar;
 mod site_adapters;
 mod storage;
 mod sync_bundle;
+mod update_helper;
 mod updater;
 
 use platform::ProxyTestResult;
@@ -2568,6 +2569,10 @@ fn try_forward_cue_callback_from_cli() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 pub fn run() {
+  if update_helper::maybe_run_from_args() {
+    return;
+  }
+
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -2642,8 +2647,14 @@ pub fn run() {
           },
         )?;
       }
+      if std::env::var_os("MAAM_UPDATE_START_GATE").is_some() && !proxy_gate_adapter.is_running()
+      {
+        proxy_gate_adapter.start().map_err(|error| {
+          std::io::Error::other(format!("更新后首次启动无法恢复 Proxy Gate: {error}"))
+        })?;
+      }
       app.manage(proxy_gate_adapter);
-      let session_mgr = Arc::new(SessionManager::new(app_data_dir));
+      let session_mgr = Arc::new(SessionManager::new(app_data_dir.clone()));
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -2812,6 +2823,11 @@ pub fn run() {
       tauri::async_runtime::spawn(async move {
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
       });
+      update_helper::publish_startup_health(
+        &app_data_dir,
+        &app.package_info().version.to_string(),
+      )
+      .map_err(|error| std::io::Error::other(format!("更新后首次启动体检失败: {error}")))?;
 
       Ok(())
     })

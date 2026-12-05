@@ -577,6 +577,7 @@ export interface UpdateCheckResult {
   filename: string | null;
   size: number | null;
   releasePageUrl: string;
+  signedManifest: string | null;
 }
 
 export interface UpdateProgressEvent {

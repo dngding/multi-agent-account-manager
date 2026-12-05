@@ -4750,6 +4750,7 @@ async function runDownloadAndInstall(): Promise<void> {
         downloadUrl: res.downloadUrl,
         sha256: res.sha256,
         filename: res.filename,
+        signedManifest: res.signedManifest,
       },
     });
     updateState.outcomeStatus = outcome.status;
