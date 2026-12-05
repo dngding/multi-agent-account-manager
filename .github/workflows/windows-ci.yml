@@ -42,6 +42,18 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run test:proxy-pool-watch
+      - name: Validate upstream sync tooling
+        shell: powershell
+        run: |
+          $baseline = Get-Content upstream-baseline.json -Raw | ConvertFrom-Json
+          ./scripts/check-upstream-drift.ps1 `
+            -TargetTag $baseline.upstream.tag `
+            -SkipFetch `
+            -SkipRelease `
+            -OutputDirectory "$env:RUNNER_TEMP/upstream-drift-validation"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
       - name: Check changed Rust formatting (advisory)
         continue-on-error: true
         shell: pwsh

@@ -22,5 +22,8 @@ keystore.properties
 promo-video/
 acceptance-artifacts/
 acceptance-artifacts-*.html
+.release-artifacts/
+.upstream-drift/
+.upstream-sync/
 
 src-tauri/binaries

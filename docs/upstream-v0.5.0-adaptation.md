@@ -48,6 +48,7 @@ Proxy Gate 继续作为独立 sidecar：
 - [x] TypeScript、Windows Rust、Proxy Gate、Release 和 NSIS 的 v0.5.0 Windows CI
 - [x] Windows Gate 代理上游断线后的 health=unavailable、新连接 503 和旧连接关闭
 - [x] 启动、重新聚焦和最长每 6 小时的代理池周更自动巡检与持久提醒
+- [x] 上游基线、漂移报告、隔离同步 worktree、本地验证和每周自动检查工具链
 
 ## 4. 关键入口
 
@@ -77,7 +78,6 @@ Proxy Gate 继续作为独立 sidecar：
 
 ## 5. 尚未完成
 
-- [ ] 每周自动检查上游新 tag / release 并生成漂移报告的 workflow
 - [ ] 旧账号首次迁移到 Gate 时的批量预检报告和分批重绑工具
 - [ ] 孤立绑定的人工确认清理操作
 - [ ] 更新 manifest 签名和独立更新助手的二进制自动回滚
@@ -153,13 +153,13 @@ Muse 场景仍需独立实机验收。
 
 ## 8. 上游后续更新流程
 
-1. 记录当前适配提交和上游基线；
-2. fetch 上游 tag 并比较 `v0.5.0..新版本`；
-3. 优先处理 `session_manager.rs`、`lib.rs`、`main.ts`、`types.ts`、更新器和 capability；
-4. 在新分支套用 Proxy Gate 补丁，禁止直接在原作者的 `main` 上提交；
-5. 跑 TypeScript、Rust、Gate、Release 和 NSIS CI；
+1. 运行 `scripts/check-upstream-drift.ps1`，核对上游 tag、Release、提交和高冲突文件；
+2. 运行 `scripts/sync-upstream.ps1 -TargetTag latest`，生成补丁和隔离 worktree；
+3. 仅在隔离分支中应用适配补丁并解决冲突，禁止直接在原作者 `main` 上提交；
+4. 优先处理 `session_manager.rs`、`lib.rs`、`main.ts`、`types.ts`、更新器和 capability；
+5. 运行 `scripts/build-adapted-release.ps1 -BuildInstaller` 或 Windows CI；
 6. 在隔离数据目录做 Gate、代理池断线和周更重绑验收；
-7. 通过后才更新安装包、操作文档和来源基线。
+7. 通过后才更新 `upstream-baseline.json`、安装包、操作文档和来源基线。
 
 高冲突文件：
 

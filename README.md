@@ -308,6 +308,10 @@ bash scripts/build-ios-ipa.sh
 cd relay-worker && npx wrangler deploy
 ```
 
+上游发布新版本时，使用 [上游同步工具链](docs/upstream-sync-tooling.md) 检查漂移并创建
+隔离 worktree。仓库每周自动检查原作者稳定 tag 和 GitHub Release；工具默认只生成报告
+与补丁，不会推送或覆盖当前安装。
+
 ---
 
 ## 参考与致谢
