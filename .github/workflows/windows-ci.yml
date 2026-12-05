@@ -66,7 +66,6 @@ jobs:
           $baseline = Get-Content upstream-baseline.json -Raw | ConvertFrom-Json
           ./scripts/check-upstream-drift.ps1 `
             -TargetTag $baseline.upstream.tag `
-            -SkipFetch `
             -SkipRelease `
             -OutputDirectory "$env:RUNNER_TEMP/upstream-drift-validation"
           if ($LASTEXITCODE -ne 0) {
