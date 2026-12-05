@@ -104,7 +104,7 @@ $env:PROXY_GATE_CONFIG = "C:\path\to\proxy-gate.json"
 3. 诊断不会修改 Gate、代理池或账号绑定；它会更新
    `%APPDATA%\com.ldjx.accountmanager\proxy-pool-revision.json` 中的最近成功观察，
    避免下一次检查失败时丢失上次可见状态。
-4. 孤立绑定只报告，不会自动解除；清理需要后续明确的修复动作。
+4. 孤立绑定只报告；后续修复动作必须由用户再次确认后才会执行。
 
 更新前备份：
 
@@ -205,7 +205,10 @@ mutation lock 内校验当前代理池来源、revision、旧 assignment 的
 - Windows 托盘和叠号并行运行时，通过带 token/instance 校验的本机控制协议协调写入。
 
 它不证明两个入口拥有不同的公网出口，也不等价于独立虚拟机、独立设备或系统级
-沙箱。Android 的系统 WebView 不支持 WebView2 的按账号代理参数，因此 Android
-版本没有这套“网络入口 + 账号 + Windows WebView2 数据目录”的联动隔离；它只保留
-Android 自身的独立 WebView profile 会话隔离。需要代理链路与账号绑定同时隔离时，
-当前应使用 Windows 版。
+沙箱。Android 在系统 WebView 支持 `PROXY_OVERRIDE` 时，会把当前账号的代理规则
+应用到应用内 WebView，并且只在代理确认生效后加载或恢复页面；能力缺失、代理格式
+错误或覆盖失败都会 emit session failed、清空页面并关闭会话。Android 仍使用单进程
+WebView 代理覆盖，不能像 Windows Gate 一样为每个账号维护独立固定端口、持续健康
+检查、断线关闭旧隧道或提供系统级拒绝直连，因此只属于条件式网络绑定。Android 实机
+对 `PROXY_OVERRIDE + MULTI_PROFILE` 的组合仍需独立验收；需要已验证的完整链路隔离
+时使用 Windows 版。

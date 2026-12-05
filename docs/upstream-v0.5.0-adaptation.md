@@ -83,7 +83,8 @@ Proxy Gate 继续作为独立 sidecar：
 - [ ] 更新 manifest 签名和独立更新助手的二进制自动回滚
 - [ ] 安装器退出码、首次启动和新版本健康检查的自动化端到端测试
 - [ ] 当前分支在隔离 Windows 数据目录中的完整实机验收
-- [ ] Android 上对应网络隔离能力的可行性验证
+- [x] Android `PROXY_OVERRIDE` fail-closed 打开流程：仅在代理确认后加载/恢复，能力缺失、格式错误或异常时阻止会话
+- [ ] Android 真机/模拟器上 `PROXY_OVERRIDE + MULTI_PROFILE`、代理断线和失败路径的实机验收
 
 ## 6. CI 与产物
 

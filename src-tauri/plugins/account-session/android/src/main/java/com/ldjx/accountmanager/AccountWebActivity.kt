@@ -118,6 +118,9 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private var proxyOverrideApplying: Boolean = false
+    private var appliedProxyRule: String? = null
+    private var proxyOperationGeneration: Long = 0L
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -1121,13 +1124,40 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
-        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
-            applyAndroidProxyIfNeeded(proxyRaw) {}
+        val spec = currentSpec
+        val proxyRaw = spec?.proxyUrl?.trim().orEmpty()
+        val resumeWebViews = {
+            mainWebView?.onResume()
+            popupWebView?.onResume()
+            if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
         }
-        mainWebView?.onResume()
-        popupWebView?.onResume()
-        if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
+        if (spec == null) {
+            resumeWebViews()
+            return
+        }
+        if (proxyRaw.isEmpty()) {
+            if (proxyOverrideApplying || proxyOverrideApplied) {
+                applyAndroidProxyIfNeeded(
+                    proxyRaw,
+                    onReady = resumeWebViews,
+                    onFailure = { detail -> failAndroidProxySession(spec, detail) },
+                )
+            } else {
+                resumeWebViews()
+            }
+            return
+        }
+        if (!proxyOverrideApplying && proxyOverrideApplied && appliedProxyRule == proxyRaw) {
+            resumeWebViews()
+            return
+        }
+        if (!proxyOverrideApplying) {
+            applyAndroidProxyIfNeeded(
+                proxyRaw,
+                onReady = resumeWebViews,
+                onFailure = { detail -> failAndroidProxySession(spec, detail) },
+            )
+        }
     }
 
     override fun onPause() {
@@ -1664,19 +1694,23 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
             val restoredUrl = cached?.url
-            applyAndroidProxyIfNeeded(spec.proxyUrl) {
-                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
-                if (restoredUrl == null) {
-                    created.loadUrl(spec.entryUrl)
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            applyAndroidProxyIfNeeded(
+                spec.proxyUrl,
+                onReady = {
+                    if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    if (restoredUrl == null) {
+                        created.loadUrl(spec.entryUrl)
+                    } else {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        }
+                        created.onResume()
+                        committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                        AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                     }
-                    created.onResume()
-                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
-                }
-            }
+                },
+                onFailure = { detail -> failAndroidProxySession(spec, detail) },
+            )
         } catch (t: Throwable) {
             mainWebView = null
             mainWebContainer.removeAllViews()
@@ -1704,42 +1738,98 @@ class AccountWebActivity : AppCompatActivity() {
             lower.startsWith("socks5://")
     }
 
-    private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
+    private fun applyAndroidProxyIfNeeded(
+        proxyUrl: String?,
+        onReady: () -> Unit,
+        onFailure: (String) -> Unit,
+    ) {
         val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        if (cleaned.isEmpty()) {
+            if (!proxyOverrideApplied && !proxyOverrideApplying) {
+                onReady()
+                return
+            }
+            val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
+            val operation = ++proxyOperationGeneration
+            try {
+                proxyOverrideApplying = true
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    if (operation == proxyOperationGeneration) {
+                        proxyOverrideApplied = false
+                        proxyOverrideApplying = false
+                        appliedProxyRule = null
+                        onReady()
+                    }
+                }
+            } catch (t: Throwable) {
+                proxyOverrideApplying = false
+                onFailure("清除代理覆盖失败: ${t.message ?: t.javaClass.simpleName}")
+            }
+            return
+        }
+        if (proxyOverrideApplied && appliedProxyRule == cleaned) {
             onReady()
+            return
+        }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            onFailure("设备系统 WebView 不支持 PROXY_OVERRIDE，已阻止账号打开")
+            return
+        }
+        if (!isSupportedAndroidProxyRule(cleaned)) {
+            onFailure("账号代理格式不受 Android WebView 支持，已阻止账号打开")
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
         try {
-            if (isSupportedAndroidProxyRule(cleaned)) {
-                val cfg = ProxyConfig.Builder()
-                    .addProxyRule(cleaned)
-                    .addBypassRule("localhost")
-                    .addBypassRule("127.0.0.1")
-                    .addBypassRule("[::1]")
-                    .addBypassRule("tauri.localhost")
-                    .addBypassRule("*.localhost")
-                    .build()
-                proxyOverrideApplied = true
-                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
-            } else if (proxyOverrideApplied) {
-                proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
-            } else {
-                onReady()
+            val cfg = ProxyConfig.Builder()
+                .addProxyRule(cleaned)
+                .addBypassRule("localhost")
+                .addBypassRule("127.0.0.1")
+                .addBypassRule("[::1]")
+                .addBypassRule("tauri.localhost")
+                .addBypassRule("*.localhost")
+                .build()
+            val operation = ++proxyOperationGeneration
+            proxyOverrideApplying = true
+            ProxyController.getInstance().setProxyOverride(cfg, executor) {
+                if (operation == proxyOperationGeneration) {
+                    proxyOverrideApplied = true
+                    proxyOverrideApplying = false
+                    appliedProxyRule = cleaned
+                    onReady()
+                }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             proxyOverrideApplied = false
-            onReady()
+            proxyOverrideApplying = false
+            appliedProxyRule = null
+            onFailure("应用代理覆盖失败: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
-    private fun clearAndroidProxyOverride() {
-        if (!proxyOverrideApplied || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            return
+    private fun failAndroidProxySession(spec: AndroidAccountSessionSpec, detail: String) {
+        if (isDestroyed || isFinishing || currentSpec !== spec) return
+        mainInputEnabled = false
+        popupInputEnabled = false
+        mainWebView?.let { view ->
+            view.visibility = View.INVISIBLE
+            view.isFocusable = false
+            view.isFocusableInTouchMode = false
+            runCatching { view.stopLoading() }
+            runCatching { view.loadUrl("about:blank") }
         }
+        AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, detail)
+        closingFromManager = true
+        finish()
+    }
+
+    private fun clearAndroidProxyOverride() {
+        val shouldClear = proxyOverrideApplied || proxyOverrideApplying
+        ++proxyOperationGeneration
         proxyOverrideApplied = false
+        proxyOverrideApplying = false
+        appliedProxyRule = null
+        if (!shouldClear || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
         try {
             ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
         } catch (_: Throwable) {
