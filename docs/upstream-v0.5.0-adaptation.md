@@ -97,8 +97,19 @@ Proxy Gate 继续作为独立 sidecar：
 
 - `npm run build`
 - `npm run test:proxy-pool-watch`
+- `git diff --check`
 
-Windows CI：
+当前集成分支状态（2026-12-05）：
+
+- 最新本地提交：`2a7f6e8`（批量迁移合入后）。
+- 用户 fork 的 GitHub Actions 当前被仓库设置禁用，手动 dispatch 返回 422；
+  因此 `2a7f6e8` 之后的 Rust 单测、Rustfmt、Windows NSIS 和安装器构建尚未取得
+  最终 CI 证据。
+- 本机没有 Cargo/Rust/MSVC/Windows SDK，不能把前端构建通过替代 Rust 原生编译。
+- 最终发布前必须在 GitHub Actions 重新启用后，对最终 HEAD 补跑 Windows CI；
+  或安装完整 Rust/MSVC 工具链后在本机补跑。
+
+最近一次可用的 Windows CI（历史基线，只覆盖 `fc3df0e`）：
 
 - 代码提交：`fc3df0e`
 - Run ID：`47377916058`
@@ -110,7 +121,7 @@ Windows CI：
 - 唯一 annotation：第 9 步 `Check changed Rust formatting (advisory)` 返回 1；
   该步骤不阻断后续 Rust 测试、Gate 构建和安装包构建。
 
-Artifact：
+历史 Artifact（对应 `fc3df0e`，不覆盖后续批量迁移、更新助手和本轮加固）：
 
 - 名称：`windows-x64-nsis-acceptance`
 - ID：`15863930806`
@@ -128,7 +139,7 @@ Artifact：
 ZIP SHA-256 与 GitHub artifact digest 一致，压缩包内三个文件已重新计算 SHA-256。
 验收产物只保存在本地 `acceptance-artifacts/`，不提交到源码仓库。
 
-Gate 代理上游断线验收已使用上表中的 v0.5.0 打包产物重新完成，见
+Gate 代理上游断线验收已使用上表中的 v0.5.0 历史打包产物完成，见
 `proxy-gate/docs/windows-acceptance-2026-12-05.md`。验证覆盖初始 200、上游断线后的
 新连接 503、已有连接关闭、Gate 保持运行和禁止直连回退。账号管理 UI 向导与事务、
 真实机场订阅周更、生产指纹漂移、逐号重绑、重绑响应中断对账、更新备份恢复和登录态

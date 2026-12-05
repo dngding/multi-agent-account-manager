@@ -1857,7 +1857,19 @@ impl ProxyGateAdapter {
     }
     self.start_locked()?;
     let descriptor = self.require_live_descriptor()?;
-    self.assign_with_descriptor(&descriptor, provider_id, uuid, entry_id, None)
+    self.assign_with_descriptor(
+      &descriptor,
+      provider_id,
+      uuid,
+      entry_id,
+      Some(json!({
+        "pool": {
+          "sourcePath": source.to_string_lossy(),
+          "revision": expected_pool_revision,
+        },
+        "assignment": null
+      })),
+    )
   }
 
   pub fn reassign(
@@ -1870,7 +1882,23 @@ impl ProxyGateAdapter {
     let _operation = self.lock_operation()?;
     self.start_locked()?;
     let descriptor = self.require_live_descriptor()?;
-    self.assign_with_descriptor(&descriptor, provider_id, uuid, entry_id, Some(precondition))
+    self.assign_with_descriptor(
+      &descriptor,
+      provider_id,
+      uuid,
+      entry_id,
+      Some(json!({
+        "pool": {
+          "sourcePath": precondition.pool_source_path,
+          "revision": precondition.pool_revision,
+        },
+        "assignment": {
+          "entryId": precondition.entry_id,
+          "fingerprint": precondition.fingerprint,
+          "port": precondition.port,
+        }
+      })),
+    )
   }
 
   pub fn require_assignment_precondition_capability(&self) -> Result<(), String> {
@@ -1896,7 +1924,7 @@ impl ProxyGateAdapter {
     provider_id: &str,
     uuid: &str,
     entry_id: &str,
-    precondition: Option<&ProxyGateReassignPrecondition>,
+    precondition: Option<Value>,
   ) -> Result<ProxyGateAssignment, String> {
     if provider_id.trim().is_empty() || uuid.trim().is_empty() {
       return Err("providerId 和 uuid 不能为空".to_string());
@@ -1911,28 +1939,18 @@ impl ProxyGateAdapter {
       "entryId".to_string(),
       Value::String(entry_id.trim().to_string()),
     );
-    if let Some(precondition) = precondition {
-      params.insert(
-        "precondition".to_string(),
-        json!({
-            "pool": {
-                "sourcePath": precondition.pool_source_path,
-                "revision": precondition.pool_revision,
-            },
-            "assignment": {
-                "entryId": precondition.entry_id,
-                "fingerprint": precondition.fingerprint,
-                "port": precondition.port,
-            },
-        }),
-      );
+    if let Some(precondition) = precondition.as_ref() {
+      params.insert("precondition".to_string(), precondition.clone());
     }
+    let required_capability = precondition
+      .as_ref()
+      .map(|_| ASSIGNMENT_PRECONDITION_V1);
     let value = self.rpc_call_with_required_capability(
       descriptor,
       "assignment.assign",
       params,
       CONTROL_PROBE_TIMEOUT,
-      precondition.map(|_| ASSIGNMENT_PRECONDITION_V1),
+      required_capability,
     )?;
     let output: AssignOutput = serde_json::from_value(value)
       .map_err(|error| format!("Proxy Gate 绑定结果格式无效：{error}"))?;

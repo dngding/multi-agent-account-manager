@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,19 +12,83 @@ pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
 pub const MIGRATION_STATE_FILE: &str = "proxy-gate-batch-migration.json";
 static MIGRATION_OPERATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-struct MigrationOperationGuard;
+struct MigrationOperationGuard {
+  #[cfg(windows)]
+  mutex_handle: usize,
+}
 
 impl Drop for MigrationOperationGuard {
   fn drop(&mut self) {
+    #[cfg(windows)]
+    {
+      use windows::Win32::Foundation::{CloseHandle, HANDLE};
+      use windows::Win32::System::Threading::ReleaseMutex;
+
+      let handle = HANDLE(self.mutex_handle as *mut core::ffi::c_void);
+      unsafe {
+        let _ = ReleaseMutex(handle);
+        let _ = CloseHandle(handle);
+      }
+    }
     MIGRATION_OPERATION_ACTIVE.store(false, Ordering::SeqCst);
   }
 }
 
-pub fn try_acquire_operation() -> Result<impl Drop, String> {
+pub fn try_acquire_operation(data_dir: &Path) -> Result<impl Drop, String> {
   MIGRATION_OPERATION_ACTIVE
     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
     .map_err(|_| "MIGRATION_BUSY: 已有批量迁移任务在运行".to_string())?;
-  Ok(MigrationOperationGuard)
+  #[cfg(windows)]
+  let mutex_handle = match acquire_named_mutex(data_dir) {
+    Ok(handle) => handle,
+    Err(error) => {
+      MIGRATION_OPERATION_ACTIVE.store(false, Ordering::SeqCst);
+      return Err(error);
+    }
+  };
+  Ok(MigrationOperationGuard {
+    #[cfg(windows)]
+    mutex_handle,
+  })
+}
+
+#[cfg(windows)]
+fn acquire_named_mutex(data_dir: &Path) -> Result<usize, String> {
+  use windows::core::PCWSTR;
+  use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+  use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+  let mut hasher = Sha256::new();
+  let normalized_dir = data_dir
+    .canonicalize()
+    .unwrap_or_else(|_| data_dir.to_path_buf());
+  hasher.update(
+    normalized_dir
+      .to_string_lossy()
+      .to_ascii_lowercase()
+      .as_bytes(),
+  );
+  let digest = format!("{:x}", hasher.finalize());
+  let mut name = format!("Local\\maam-proxy-gate-migration-{}", &digest[..24])
+    .encode_utf16()
+    .collect::<Vec<_>>();
+  name.push(0);
+  let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+    .map_err(|error| format!("创建批量迁移跨进程锁失败：{error}"))?;
+  let wait = unsafe { WaitForSingleObject(mutex, 0) };
+  if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+    return Ok(mutex.0 as usize);
+  }
+  unsafe {
+    let _ = CloseHandle(mutex);
+  }
+  if wait == WAIT_TIMEOUT {
+    Err("MIGRATION_BUSY: 另一个叠号进程正在执行批量迁移".to_string())
+  } else if wait == WAIT_FAILED {
+    Err("等待批量迁移跨进程锁失败".to_string())
+  } else {
+    Err(format!("批量迁移跨进程锁返回未知状态：{}", wait.0))
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,10 +251,26 @@ pub fn classify_account(
       ));
     }
     "orphan_binding" => {
-      return Err(issue(
-        "ORPHAN_GATE_BINDING",
-        "Gate 中存在账号绑定，但账号当前未使用 Gate 端点；需先人工核对。",
-      ));
+      let Some(assignment) = assignment else {
+        return Err(issue(
+          "ORPHAN_GATE_BINDING",
+          "Gate 中存在账号绑定，但无法读取对应绑定详情。",
+        ));
+      };
+      if !assignment.binding_valid {
+        return Err(issue(
+          "ORPHAN_GATE_BINDING_INVALID",
+          "账号存在失效的孤立 Gate 绑定，需先人工核对。",
+        ));
+      }
+      if assignment.entry_id != target_entry_id
+        || assignment.fingerprint != target_fingerprint
+      {
+        return Err(issue(
+          "ORPHAN_GATE_BINDING_OTHER_ENTRY",
+          "账号已有其他入口的孤立 Gate 绑定，未自动改绑。",
+        ));
+      }
     }
     _ => {}
   }
@@ -378,7 +458,7 @@ mod tests {
   }
 
   #[test]
-  fn gate_missing_and_orphan_bindings_are_ineligible() {
+  fn gate_missing_is_ineligible_and_same_target_orphan_can_be_repaired() {
     let missing = classify_account(
       &account(Some("http://127.0.0.1:19100"), None),
       &[],
@@ -396,8 +476,21 @@ mod tests {
       "entry",
       "fingerprint",
     )
+    .unwrap();
+    assert_eq!(orphan.current_mode, "orphan_binding");
+  }
+
+  #[test]
+  fn orphan_binding_for_another_entry_is_ineligible() {
+    let issue = classify_account(
+      &account(Some("http://127.0.0.1:7890"), None),
+      &[assignment()],
+      false,
+      "other-entry",
+      "fingerprint",
+    )
     .unwrap_err();
-    assert_eq!(orphan.code, "ORPHAN_GATE_BINDING");
+    assert_eq!(issue.code, "ORPHAN_GATE_BINDING_OTHER_ENTRY");
   }
 
   #[test]
@@ -423,9 +516,10 @@ mod tests {
 
   #[test]
   fn migration_operations_are_single_flight() {
-    let first = try_acquire_operation().unwrap();
-    assert!(try_acquire_operation().is_err());
+    let data_dir = std::env::temp_dir().join("maam-proxy-gate-migration-lock-test");
+    let first = try_acquire_operation(&data_dir).unwrap();
+    assert!(try_acquire_operation(&data_dir).is_err());
     drop(first);
-    assert!(try_acquire_operation().is_ok());
+    assert!(try_acquire_operation(&data_dir).is_ok());
   }
 }

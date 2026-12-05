@@ -11,6 +11,7 @@ const HELPER_RESULT_FILE: &str = "last-update-helper.json";
 const HEALTH_REPORT_ENV: &str = "MAAM_UPDATE_HEALTH_REPORT";
 const START_GATE_ENV: &str = "MAAM_UPDATE_START_GATE";
 const MAX_HELPER_JSON_BYTES: u64 = 1024 * 1024;
+const HEALTH_STABILITY_WINDOW: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,7 +306,19 @@ fn launch_and_verify(plan: &UpdateHelperPlan, expected_version: &str) -> bool {
         && report.pid == child.id();
       let _ = fs::remove_file(&report_path);
       if healthy {
-        return true;
+        let stable_until = Instant::now() + HEALTH_STABILITY_WINDOW;
+        loop {
+          match child.try_wait() {
+            Ok(Some(_)) => return false,
+            Ok(None) if Instant::now() >= stable_until => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => {
+              let _ = child.kill();
+              let _ = child.wait();
+              return false;
+            }
+          }
+        }
       }
     }
     match child.try_wait() {

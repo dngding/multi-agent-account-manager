@@ -287,14 +287,15 @@
 
 ## 应用内更新与发版
 
-- **客户端检查更新**：桌面端点击左侧栏底部「更新」按钮，移动端在 **「我的 → 检查更新」** 检查最新版本，可一键下载校验安装（iOS 跳转至发布页下载最新 IPA）；启动后也会静默检查一次并展示红点提醒。适配版只从本 fork 的 Releases 检查更新。Windows 会先校验 SHA-256、停止 Proxy Gate 并创建更新前备份，再启动安装器。若升级后应用仍可启动，可在更新弹窗选择备份并安排重启恢复；若主程序本身无法启动，可按 `backup-manifest.json` 手工恢复数据，主程序二进制自动回滚仍待独立更新助手。
+- **客户端检查更新**：桌面端点击左侧栏底部「更新」按钮，移动端在 **「我的 → 检查更新」** 检查最新版本，可一键下载校验安装（iOS 跳转至发布页下载最新 IPA）；启动后也会静默检查一次并展示红点提醒。适配版只从本 fork 的 Releases 检查更新。Windows 会先校验 Ed25519 签名清单与安装包 SHA-256，停止 Proxy Gate 并创建更新前备份。独立更新助手随后运行 NSIS、检查退出码和新版本首次启动；失败时会恢复备份数据并自动回滚主程序。真实 UAC、NSIS 覆盖和失败回滚端到端测试仍待隔离安装验收。
 - **维护者发布新版本**：
   1. 同步更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `src-tauri/tauri.conf.json` 中的应用版本号。
-  2. 提交并推送 `v*` 标签（GitHub Actions 将自动编译四端安装包（macOS / Windows / Android / iOS）、生成 `latest.json` 并创建 Release）：
+  2. 配置 `MAAM_UPDATE_PUBLIC_KEY` 与 `MAAM_UPDATE_SIGNING_KEY`。发布任务会校验公私钥匹配，并为 `latest.json` 生成 Ed25519 签名。
+  3. 提交并推送 `v*` 标签到本 fork（GitHub Actions 将自动编译四端安装包（macOS / Windows / Android / iOS）、生成签名 `latest.json` 并创建 Release）：
 
      ```bash
-     git tag v0.3.0
-     git push origin v0.3.0
+     git tag v0.5.0
+     git push fork v0.5.0
      ```
 
 ---

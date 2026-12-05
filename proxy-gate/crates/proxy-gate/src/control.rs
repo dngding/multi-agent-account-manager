@@ -979,7 +979,10 @@ mod tests {
         assert_eq!(first["result"]["protocol"], "PGCP/1");
         assert_eq!(
             first["result"]["capabilities"],
-            json!(["assignment.assign.precondition.v1"])
+            json!([
+                "assignment.assign.precondition.v1",
+                "assignment.unassign.precondition.v1"
+            ])
         );
         assert!(second["result"].get("assignments").is_some());
 

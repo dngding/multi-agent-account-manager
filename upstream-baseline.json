@@ -11,7 +11,7 @@
     "repository": "dngding/multi-agent-account-manager",
     "url": "https://github.com/dngding/multi-agent-account-manager.git",
     "branch": "integration/proxy-gate-v0.5.0",
-    "commit": "fc3df0e89fe612cc6ed5b233a75ec6ee36a32539",
+    "commit": "2a7f6e8c1489e445c1423b965ddb3d5acc470f0b",
     "verificationCommit": "98d5492b9a148442d427ab465aa2874daaa27d64"
   },
   "versions": {
@@ -36,9 +36,11 @@
     "src-tauri/src/providers.rs",
     "src-tauri/src/proxy_bridge.rs",
     "src-tauri/src/proxy_gate_adapter.rs",
+    "src-tauri/src/proxy_gate_migration.rs",
     "src-tauri/src/safe_updater.rs",
     "src-tauri/src/session_manager.rs",
     "src-tauri/src/singbox_sidecar.rs",
+    "src-tauri/src/update_helper.rs",
     "src-tauri/src/updater.rs"
   ]
 }

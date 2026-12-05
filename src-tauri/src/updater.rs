@@ -839,6 +839,8 @@ async fn install_windows_update(
   );
 
   let data_dir = crate::safe_updater::resolve_data_dir(app)?;
+  let _migration_operation =
+    crate::proxy_gate_migration::try_acquire_operation(&data_dir)?;
   let backup = crate::safe_updater::prepare_update_backup(app, target_version)?;
   let gate_was_running = app
     .state::<crate::proxy_gate_adapter::ProxyGateAdapter>()

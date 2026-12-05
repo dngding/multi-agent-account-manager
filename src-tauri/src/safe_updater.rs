@@ -590,6 +590,13 @@ impl SafeUpdater {
         restorable: true,
       },
       BackupCandidate {
+        kind: "gate-migration",
+        source: self
+          .data_dir
+          .join(crate::proxy_gate_migration::MIGRATION_STATE_FILE),
+        restorable: true,
+      },
+      BackupCandidate {
         kind: "site-adapters",
         source: self.data_dir.join("site_adapters.json"),
         restorable: true,

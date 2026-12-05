@@ -1191,7 +1191,8 @@ async fn plan_proxy_gate_account_migration(
   if !cfg!(windows) {
     return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
   }
-  let _operation = proxy_gate_migration::try_acquire_operation()?;
+  let data_dir = safe_updater::resolve_data_dir(&app)?;
+  let _operation = proxy_gate_migration::try_acquire_operation(&data_dir)?;
   if pool_source_path.trim().is_empty() || entry_id.trim().is_empty() {
     return Err("必须明确选择代理池来源和目标 Gate 入口".to_string());
   }
@@ -1277,7 +1278,6 @@ async fn plan_proxy_gate_account_migration(
     baseline_confirmation_blocked,
     error: None,
   };
-  let data_dir = safe_updater::resolve_data_dir(&app)?;
   proxy_gate_migration::save_report(&data_dir, &report)?;
   Ok(report)
 }
@@ -1297,8 +1297,8 @@ async fn execute_proxy_gate_account_migration(
   if !cfg!(windows) {
     return Err("Proxy Gate 目前仅支持 Windows 桌面版".to_string());
   }
-  let _operation = proxy_gate_migration::try_acquire_operation()?;
   let data_dir = safe_updater::resolve_data_dir(&app)?;
+  let _operation = proxy_gate_migration::try_acquire_operation(&data_dir)?;
   let mut report = proxy_gate_migration::load_report(&data_dir, Some(&plan_id))?
     .ok_or_else(|| "MIGRATION_PLAN_NOT_FOUND: 批量迁移计划不存在或已失效".to_string())?;
   let requested = proxy_gate_migration::validate_requested_account_ids(&report, &account_ids)?;
@@ -1456,7 +1456,9 @@ async fn execute_proxy_gate_account_migration(
       report.results[result_index].error = Some(match rollback {
         Ok(()) => format!("Gate 预检失败，已回滚绑定：{error}"),
         Err(rollback_error) => {
-          format!("Gate 预检失败：{error}；绑定回滚失败：{rollback_error}")
+          format!(
+            "RECONCILE_REQUIRED: Gate 预检失败：{error}；绑定回滚失败：{rollback_error}"
+          )
         }
       });
       report.updated_at_ms = proxy_gate_migration::now_ms();
@@ -1482,7 +1484,9 @@ async fn execute_proxy_gate_account_migration(
       report.results[result_index].error = Some(match rollback {
         Ok(()) => format!("账号原子保存失败，已回滚 Gate 绑定：{error}"),
         Err(rollback_error) => {
-          format!("账号原子保存失败：{error}；Gate 绑定回滚失败：{rollback_error}")
+          format!(
+            "RECONCILE_REQUIRED: 账号原子保存失败：{error}；Gate 绑定回滚失败：{rollback_error}"
+          )
         }
       });
       report.updated_at_ms = proxy_gate_migration::now_ms();
@@ -2754,6 +2758,8 @@ async fn schedule_update_restore(
   }
   let updater = updater.inner().clone();
   let updater_for_plan = updater.clone();
+  let data_dir = safe_updater::resolve_data_dir(&app)?;
+  let _migration_operation = proxy_gate_migration::try_acquire_operation(&data_dir)?;
   let backup_id_for_verify = backup_id.clone();
   let verified = tokio::task::spawn_blocking(move || updater.verify_backup(&backup_id_for_verify))
     .await
