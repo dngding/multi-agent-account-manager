@@ -101,9 +101,9 @@ Proxy Gate 继续作为独立 sidecar：
 
 当前集成分支状态（2026-12-05）：
 
-- 最新本地提交：`2a7f6e8`（批量迁移合入后）。
+- 本轮加固功能提交：`c3c7286`；其后的 `upstream-baseline.json` 更新只记录基线元数据。
 - 用户 fork 的 GitHub Actions 当前被仓库设置禁用，手动 dispatch 返回 422；
-  因此 `2a7f6e8` 之后的 Rust 单测、Rustfmt、Windows NSIS 和安装器构建尚未取得
+  因此 `c3c7286` 之后的 Rust 单测、Rustfmt、Windows NSIS 和安装器构建尚未取得
   最终 CI 证据。
 - 本机没有 Cargo/Rust/MSVC/Windows SDK，不能把前端构建通过替代 Rust 原生编译。
 - 最终发布前必须在 GitHub Actions 重新启用后，对最终 HEAD 补跑 Windows CI；
