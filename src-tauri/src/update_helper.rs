@@ -332,7 +332,7 @@ fn launch_and_verify(plan: &UpdateHelperPlan, expected_version: &str) -> bool {
 
 fn run_installer(path: &Path, timeout_secs: u64) -> Result<i32, String> {
   let mut child = std::process::Command::new(path)
-    .args(["/P", "/UPDATE", "/R"])
+    .args(["/P", "/UPDATE"])
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null())

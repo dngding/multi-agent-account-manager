@@ -7,10 +7,11 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
+  "https://github.com/dngding/multi-agent-account-manager/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const RELEASES_PAGE_URL: &str = "https://github.com/ldjx7/multi-agent-account-manager/releases";
+  "https://api.github.com/repos/dngding/multi-agent-account-manager/releases/latest";
+const RELEASES_PAGE_URL: &str =
+  "https://github.com/dngding/multi-agent-account-manager/releases";
 const SIGNED_MANIFEST_SCHEMA_VERSION: u32 = 2;
 const MAX_SIGNED_MANIFEST_BYTES: usize = 1024 * 1024;
 const UPDATE_PUBLIC_KEY_B64: &str = match option_env!("MAAM_UPDATE_PUBLIC_KEY") {
