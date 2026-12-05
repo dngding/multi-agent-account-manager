@@ -203,7 +203,7 @@ fn run_helper(plan_path: &Path) -> Result<(), String> {
       result.message = format!("{error}，开始回滚");
       result.completed_at_ms = now_ms();
       write_helper_result(&plan.data_dir, &result)?;
-      return finish_rollback(&plan, result);
+      return finish_rollback(plan, result);
     }
   };
   result.installer_exit_code = Some(exit_code);
@@ -212,7 +212,7 @@ fn run_helper(plan_path: &Path) -> Result<(), String> {
     result.message = format!("安装器退出码为 {exit_code}，开始回滚");
     result.completed_at_ms = now_ms();
     write_helper_result(&plan.data_dir, &result)?;
-    return finish_rollback(&plan, result);
+    return finish_rollback(plan, result);
   }
 
   result.status = "health_checking".to_string();
@@ -235,10 +235,10 @@ fn run_helper(plan_path: &Path) -> Result<(), String> {
   result.message = "新版本未能完成首次启动体检，开始回滚".to_string();
   result.completed_at_ms = now_ms();
   write_helper_result(&plan.data_dir, &result)?;
-  finish_rollback(&plan, result)
+  finish_rollback(plan, result)
 }
 
-fn finish_rollback(mut plan: UpdateHelperPlan, mut result: UpdateHelperResult) -> Result<(), String> {
+fn finish_rollback(plan: UpdateHelperPlan, mut result: UpdateHelperResult) -> Result<(), String> {
   result.rollback_attempted = true;
   result.status = "rolling_back".to_string();
   result.message = "正在恢复更新前数据与主程序".to_string();
