@@ -16,7 +16,7 @@ use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::config::{atomic_write_json, Assignment, GateConfig};
+use crate::config::{atomic_write_json, Assignment, AssignmentConflictKind, GateConfig};
 
 const MAX_PROXY_REQUEST_BYTES: usize = 16 * 1024;
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -28,6 +28,7 @@ const PG_ENTRY_001: &str = "PG-ENTRY-001";
 const PG_BINDING_001: &str = "PG-BINDING-001";
 const PG_BINDING_002: &str = "PG-BINDING-002";
 const PG_BINDING_003: &str = "PG-BINDING-003";
+const PG_BINDING_004: &str = "PG-BINDING-004";
 const PG_PORT_001: &str = "PG-PORT-001";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +432,21 @@ impl Gateway {
                     format!("proxy pool entry {entry_id} does not exist"),
                 )
             })?;
+        if let Some(conflict) =
+            config.assignment_conflict(&account_id, &entry.id, &entry.fingerprint)
+        {
+            let reason = match conflict.kind {
+                AssignmentConflictKind::EntryId => format!(
+                    "proxy pool entry {} is already assigned to account {}; sharing an upstream listener is disabled",
+                    entry.id, conflict.assignment.account_id
+                ),
+                AssignmentConflictKind::Fingerprint => format!(
+                    "proxy pool entry {} uses a static proxy chain already assigned to account {}; sharing an identical upstream chain is disabled",
+                    entry.id, conflict.assignment.account_id
+                ),
+            };
+            return Err(GatewayError::new(PG_BINDING_004, reason));
+        }
 
         let existing_port = existing_assignment
             .as_ref()
@@ -1317,9 +1333,12 @@ mod tests {
             r#"proxies:
   - {name: fixed-a, type: ss, server: a.example, port: 443, cipher: aes-128-gcm, password: one}
   - {name: fixed-b, type: ss, server: b.example, port: 443, cipher: aes-128-gcm, password: two}
+  - {name: fixed-c, type: ss, server: c.example, port: 443, cipher: aes-128-gcm, password: three}
 listeners:
   - {name: local-a, type: http, port: 18081, proxy: fixed-a}
   - {name: local-b, type: http, port: 18082, proxy: fixed-b}
+  - {name: local-c, type: http, port: 18083, proxy: fixed-c}
+  - {name: local-same-a, type: http, port: 18084, proxy: fixed-a}
 "#,
         )
         .unwrap();
@@ -1516,17 +1535,47 @@ listeners:
         assert_eq!(unchanged_after_errors.fingerprint, current.fingerprint);
         assert_eq!(unchanged_after_errors.port, current.port);
 
+        let entry_conflict = gateway
+            .assign(
+                "account-conflict".to_string(),
+                "http:18081".to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(entry_conflict.code(), "PG-BINDING-004");
+        assert!(entry_conflict.message().contains("account-a"));
+
+        let fingerprint_conflict = gateway
+            .assign(
+                "account-conflict".to_string(),
+                "http:18084".to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fingerprint_conflict.code(), "PG-BINDING-004");
+        assert!(fingerprint_conflict.message().contains("account-a"));
+        let unchanged_after_conflicts = GateConfig::load(&config_path).unwrap();
+        assert_eq!(unchanged_after_conflicts.assignments.len(), 2);
+        assert!(!unchanged_after_conflicts
+            .assignments
+            .iter()
+            .any(|assignment| assignment.account_id == "account-conflict"));
+
         let updated = gateway
             .assign(
                 "account-a".to_string(),
-                "http:18082".to_string(),
+                "http:18083".to_string(),
                 None,
                 Some(precondition),
             )
             .await
             .unwrap();
         assert_eq!(updated.endpoint, first.endpoint);
-        assert_eq!(updated.entry_id, "http:18082");
+        assert_eq!(updated.entry_id, "http:18083");
         assert_ne!(updated.fingerprint, current.fingerprint);
 
         let cleanup = AssignmentRemovalPrecondition {

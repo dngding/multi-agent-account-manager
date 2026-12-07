@@ -48,7 +48,7 @@ Example request and response:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"token":"...","instanceId":"...","protocolVersion":1}}
-{"jsonrpc":"2.0","id":1,"result":{"protocol":"PGCP/1","protocolVersion":1,"instanceId":"...","pid":12345,"startedAtMs":1790000000000,"capabilities":["assignment.assign.precondition.v1","assignment.unassign.precondition.v1"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":"PGCP/1","protocolVersion":1,"instanceId":"...","pid":12345,"startedAtMs":1790000000000,"capabilities":["assignment.assign.precondition.v1","assignment.unassign.precondition.v1","assignment.unique.v1"]}}
 ```
 
 The hello token can alternatively be supplied as
@@ -79,7 +79,8 @@ Result:
   "startedAtMs": 1790000000000,
   "capabilities": [
     "assignment.assign.precondition.v1",
-    "assignment.unassign.precondition.v1"
+    "assignment.unassign.precondition.v1",
+    "assignment.unique.v1"
   ]
 }
 ```
@@ -87,6 +88,12 @@ Result:
 `capabilities` is an extensible list. Clients must refuse a rebind when
 `assignment.assign.precondition.v1` is absent instead of sending an older Gate
 fields it may silently ignore.
+
+Clients must require `assignment.unique.v1` before creating, updating, or
+batch-allocating account bindings. Gate rejects attempts to share an existing
+`entryId` or an identical static proxy-chain fingerprint with another account.
+Legacy configurations that already contain duplicate assignments remain
+loadable so they can be repaired, but no new sharing is accepted.
 
 ### `system.snapshot`
 
@@ -173,6 +180,12 @@ When an account already has an assignment, its existing port is always reused.
 For a new account, a candidate listener is bound before configuration is
 committed. If configuration persistence fails, the candidate socket is
 dropped without changing runtime state.
+
+An assignment mutation is rejected with `PG-BINDING-004` when another account
+already uses the same pool entry or the same static proxy-chain fingerprint.
+The comparison and write happen under the shared mutation lock. Historical
+duplicates are not rejected during configuration load; rebinding one of those
+accounts to a distinct entry repairs the relationship.
 
 Guard rebind calls require the `assignment.assign.precondition.v1` capability:
 
@@ -274,6 +287,7 @@ code is always in `error.data.code`.
 | `PG-BINDING-001` | Existing assignment entry, fingerprint, or port mismatch |
 | `PG-BINDING-002` | Guarded rebind requires an existing assignment |
 | `PG-BINDING-003` | A precondition excludes an assignment that already exists |
+| `PG-BINDING-004` | Target entry or static proxy-chain fingerprint is already assigned to another account |
 
 Example:
 

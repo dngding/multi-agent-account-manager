@@ -1210,26 +1210,90 @@ async fn plan_proxy_gate_account_migration(
   })
   .await
   .map_err(|error| format!("批量迁移预检任务中断：{error}"))??;
-  let target = probe
+  let preferred_target = probe
     .entries
     .iter()
     .find(|entry| entry.entry_id == entry_id)
     .cloned()
     .ok_or_else(|| "PROXY_GATE_ENTRY_MISSING: 所选入口不在明确选择的代理池中".to_string())?;
   let snapshot = adapter.snapshot();
-  let mut eligible_accounts = Vec::new();
+  if snapshot.assignments.iter().any(|assignment| {
+    assignment.entry_id == preferred_target.entry_id
+      || assignment.fingerprint == preferred_target.fingerprint
+  }) {
+    return Err(
+      "PROXY_GATE_PREFERRED_ENTRY_IN_USE: 首选入口或相同静态代理链已被现有账号占用，请选择其他入口"
+        .to_string(),
+    );
+  }
+  let mut candidate_accounts = Vec::new();
   let mut ineligible_accounts = Vec::new();
   for account in manager.accounts.iter().cloned() {
     let is_gate = is_proxy_gate_endpoint(account.proxy_url.as_deref());
-    match proxy_gate_migration::classify_account(
-      &account,
-      &snapshot.assignments,
-      is_gate,
-      &target.entry_id,
-      &target.fingerprint,
-    ) {
-      Ok(candidate) => eligible_accounts.push(candidate),
+    match proxy_gate_migration::classify_account(&account, &snapshot.assignments, is_gate) {
+      Ok(candidate) => candidate_accounts.push(candidate),
       Err(issue) => ineligible_accounts.push(issue),
+    }
+  }
+  let candidate_ids = candidate_accounts
+    .iter()
+    .map(|account| account.account_id.clone())
+    .collect::<Vec<_>>();
+  let candidate_entries = probe
+    .entries
+    .iter()
+    .map(|entry| proxy_gate_migration::ProxyGateMigrationEntry {
+      entry_id: entry.entry_id.clone(),
+      fingerprint: entry.fingerprint.clone(),
+      display_name: entry.display_name.clone(),
+      health: Some(entry.health.clone()),
+      latency_ms: Some(entry.latency_ms),
+      duplicate_count: entry.duplicate_count,
+    })
+    .collect::<Vec<_>>();
+  let occupied_entry_ids = snapshot
+    .assignments
+    .iter()
+    .map(|assignment| assignment.entry_id.clone())
+    .collect::<Vec<_>>();
+  let occupied_fingerprints = snapshot
+    .assignments
+    .iter()
+    .map(|assignment| assignment.fingerprint.clone())
+    .collect::<Vec<_>>();
+  let allocation_result = proxy_gate_migration::allocate_unique_entries(
+    &candidate_ids,
+    &candidate_entries,
+    &occupied_entry_ids,
+    &occupied_fingerprints,
+    &preferred_target.entry_id,
+  );
+  if !candidate_ids.is_empty() && !allocation_result.preferred_entry_available {
+    return Err(
+      "PROXY_GATE_PREFERRED_ENTRY_UNAVAILABLE: 首选入口当前不可用于新绑定，请重新检测并选择其他入口"
+        .to_string(),
+    );
+  }
+  let mut allocations_by_account = allocation_result
+    .allocations
+    .into_iter()
+    .map(|allocation| (allocation.account_id, allocation.entry))
+    .collect::<std::collections::HashMap<_, _>>();
+  let mut eligible_accounts = Vec::new();
+  for mut account in candidate_accounts {
+    match allocations_by_account.remove(&account.account_id) {
+      Some(entry) => {
+        account.allocated_entry = Some(entry);
+        eligible_accounts.push(account);
+      }
+      None => ineligible_accounts.push(proxy_gate_migration::ProxyGateMigrationIssue {
+        account_id: account.account_id,
+        provider_id: account.provider_id,
+        uuid: account.uuid,
+        alias: account.alias,
+        code: "PROXY_GATE_ENTRY_POOL_EXHAUSTED".to_string(),
+        detail: "没有剩余的不重复可用入口；该账号未加入本次迁移计划。".to_string(),
+      }),
     }
   }
   let all_account_refs = manager
@@ -1252,9 +1316,11 @@ async fn plan_proxy_gate_account_migration(
       alias: account.alias.clone(),
       status: "pending".to_string(),
       endpoint: None,
+      allocated_entry: account.allocated_entry.clone(),
       error: None,
     })
     .collect::<Vec<_>>();
+  let exhausted_count = candidate_ids.len().saturating_sub(eligible_accounts.len());
   let report = ProxyGateMigrationReport {
     schema_version: proxy_gate_migration::MIGRATION_SCHEMA_VERSION,
     plan_id: uuid::Uuid::new_v4().hyphenated().to_string(),
@@ -1267,16 +1333,18 @@ async fn plan_proxy_gate_account_migration(
     },
     pool_source_path: source,
     pool_revision: probe.revision,
-    entry_id: target.entry_id,
-    entry_fingerprint: target.fingerprint,
-    entry_display_name: target.display_name,
-    entry_health: Some(target.health),
+    entry_id: preferred_target.entry_id,
+    entry_fingerprint: preferred_target.fingerprint,
+    entry_display_name: preferred_target.display_name,
+    entry_health: Some(preferred_target.health),
     eligible_accounts,
     ineligible_accounts,
     results,
     affected_account_ids: all_diff.affected_account_ids,
     baseline_confirmation_blocked,
-    error: None,
+    error: (exhausted_count > 0).then(|| {
+      format!("{exhausted_count} 个账号因没有不重复入口而未加入本次迁移计划。")
+    }),
   };
   proxy_gate_migration::save_report(&data_dir, &report)?;
   Ok(report)
@@ -1313,22 +1381,36 @@ async fn execute_proxy_gate_account_migration(
   })
   .await
   .map_err(|error| format!("批量迁移计划校验任务中断：{error}"))??;
-  let target = probe
+  let preferred_target = probe
     .entries
     .iter()
     .find(|entry| entry.entry_id == report.entry_id)
     .ok_or_else(|| {
       "MIGRATION_PLAN_INVALID: 目标入口已不在代理池，请重新生成预检计划".to_string()
     })?;
-  if probe.revision != report.pool_revision
-    || target.fingerprint != report.entry_fingerprint
-  {
+  let entries_by_id = probe
+    .entries
+    .iter()
+    .map(|entry| (entry.entry_id.as_str(), entry))
+    .collect::<std::collections::HashMap<_, _>>();
+  let invalid_plan = probe.revision != report.pool_revision
+    || preferred_target.fingerprint != report.entry_fingerprint
+    || report.eligible_accounts.iter().any(|account| {
+      account.allocated_entry.as_ref().map_or(true, |planned| {
+        entries_by_id
+          .get(planned.entry_id.as_str())
+          .map_or(true, |current| current.fingerprint != planned.fingerprint)
+      })
+    });
+  if invalid_plan {
     report.status = "invalid".to_string();
     report.updated_at_ms = proxy_gate_migration::now_ms();
     report.error =
-      Some("代理池或目标入口在计划生成后发生变化；未执行任何账号。".to_string());
+      Some("代理池或账号分配入口在计划生成后发生变化；未执行任何账号。".to_string());
     proxy_gate_migration::save_report(&data_dir, &report)?;
-    return Err("MIGRATION_PLAN_INVALID: 代理池或目标入口已变化，请重新生成预检计划".to_string());
+    return Err(
+      "MIGRATION_PLAN_INVALID: 代理池或账号分配入口已变化，请重新生成预检计划".to_string(),
+    );
   }
   let manager = mgr.get_snapshot().await;
   if !manager.conflicts.is_empty() {
@@ -1348,12 +1430,19 @@ async fn execute_proxy_gate_account_migration(
     else {
       continue;
     };
+    let planned_entry = plan_account.allocated_entry.clone().ok_or_else(|| {
+      format!(
+        "MIGRATION_PLAN_INVALID: 账号 {} 缺少逐账号入口分配",
+        plan_account.account_id
+      )
+    })?;
     let result_index = report
       .results
       .iter()
       .position(|result| result.account_id == id)
       .ok_or_else(|| format!("MIGRATION_PLAN_INVALID: 缺少账号结果槽位：{id}"))?;
     report.results[result_index].status = "running".to_string();
+    report.results[result_index].allocated_entry = Some(planned_entry.clone());
     report.results[result_index].error = None;
     proxy_gate_migration::save_report(&data_dir, &report)?;
     let current_manager = mgr.get_snapshot().await;
@@ -1376,8 +1465,8 @@ async fn execute_proxy_gate_account_migration(
       })
       .cloned();
     if let Some(assignment) = existing_assignment.as_ref() {
-      if assignment.entry_id != report.entry_id
-        || assignment.fingerprint != report.entry_fingerprint
+      if assignment.entry_id != planned_entry.entry_id
+        || assignment.fingerprint != planned_entry.fingerprint
         || !assignment.binding_valid
       {
         report.results[result_index].status = "failed".to_string();
@@ -1405,10 +1494,10 @@ async fn execute_proxy_gate_account_migration(
       let assign_adapter = adapter.clone();
       let provider_id = plan_account.provider_id.clone();
       let uuid = plan_account.uuid.clone();
-      let entry_id = report.entry_id.clone();
+      let entry_id = planned_entry.entry_id.clone();
       let source = report.pool_source_path.clone();
       let revision = report.pool_revision.clone();
-      let fingerprint = report.entry_fingerprint.clone();
+      let fingerprint = planned_entry.fingerprint.clone();
       let assignment = tokio::task::spawn_blocking(move || {
         assign_adapter.assign_for_migration(
           &provider_id,
@@ -1439,8 +1528,8 @@ async fn execute_proxy_gate_account_migration(
         }
       }
     };
-    if assignment.entry_id != report.entry_id
-      || assignment.fingerprint != report.entry_fingerprint
+    if assignment.entry_id != planned_entry.entry_id
+      || assignment.fingerprint != planned_entry.fingerprint
     {
       let _ = adapter.unassign(&plan_account.provider_id, &plan_account.uuid);
       report.results[result_index].status = "failed".to_string();

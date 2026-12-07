@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use config::{Assignment, GateConfig};
+use config::{Assignment, AssignmentConflictKind, GateConfig};
 use control::ControlServer;
 use gateway::Gateway;
 use maam_proxy_core::{discover_sources, load_pool, probe_entries, EntryHealth, HealthStatus};
@@ -221,6 +221,20 @@ fn assign(
         .iter()
         .find(|entry| entry.id == entry_id)
         .with_context(|| format!("代理池中不存在入口 {entry_id}"))?;
+    if let Some(conflict) = config.assignment_conflict(&account_id, &entry.id, &entry.fingerprint) {
+        match conflict.kind {
+            AssignmentConflictKind::EntryId => bail!(
+                "入口 {} 已绑定账号 {}；禁止多个账号共用同一上游入口",
+                entry.id,
+                conflict.assignment.account_id
+            ),
+            AssignmentConflictKind::Fingerprint => bail!(
+                "入口 {} 与账号 {} 使用同一条静态代理链；禁止共享相同上游出口链",
+                entry.id,
+                conflict.assignment.account_id
+            ),
+        }
+    }
 
     let port = match config
         .assignments

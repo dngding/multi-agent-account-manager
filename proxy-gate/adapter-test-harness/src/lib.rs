@@ -149,6 +149,10 @@ while not shutdown:
                 "instanceId": instance_id,
                 "pid": os.getpid(),
                 "startedAtMs": descriptor["startedAtMs"],
+                "capabilities": [
+                    "assignment.assign.precondition.v1",
+                    "assignment.unique.v1",
+                ],
             },
         })
         line = stream.readline()
@@ -159,9 +163,33 @@ while not shutdown:
         request_params = request.get("params", {})
         if method == "assignment.assign":
             account_id = request_params["accountId"]
+            requested_entry = request_params["entryId"]
+            conflict = next(
+                (
+                    item
+                    for item in config["assignments"]
+                    if item["accountId"] != account_id
+                    and (
+                        item["entryId"] == requested_entry
+                        or item["fingerprint"] == "fingerprint-1"
+                    )
+                ),
+                None,
+            )
+            if conflict is not None:
+                send(connection, {
+                    "jsonrpc": "2.0",
+                    "id": request.get("id"),
+                    "error": {
+                        "code": -32003,
+                        "message": "assignment already uses this entry or fingerprint",
+                        "data": {"code": "PG-BINDING-004"},
+                    },
+                })
+                continue
             assignment = {
                 "accountId": account_id,
-                "entryId": request_params["entryId"],
+                "entryId": requested_entry,
                 "fingerprint": "fingerprint-1",
                 "label": "fixed 7891",
                 "port": 19100,
@@ -172,7 +200,13 @@ while not shutdown:
             config["assignments"].append(assignment)
             with open(config_path, "w", encoding="utf-8") as handle:
                 json.dump(config, handle)
-            result = {"assignment": status()["assignments"][0]}
+            result = {
+                "assignment": next(
+                    item
+                    for item in status()["assignments"]
+                    if item["accountId"] == account_id
+                )
+            }
         elif method == "assignment.unassign":
             account_id = request_params["accountId"]
             config["assignments"] = [

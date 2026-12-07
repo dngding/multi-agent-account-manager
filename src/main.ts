@@ -38,6 +38,7 @@ import type {
   ProxyPool,
   ProxyGateAssignment,
   ProxyGateDiagnostics,
+  ProxyGateEntry,
   ProxyGateExecutableCandidate,
   ProxyGateOrphanCleanupResult,
   ProxyGateMigrationReport,
@@ -141,7 +142,7 @@ function proxyGateHealthText(
   return latencyMs == null ? label : `${label} · ${latencyMs}ms`;
 }
 
-function proxyGatePickerEntries(draft: AccountDraft): Array<{
+type ProxyGatePickerEntry = {
   entryId: string;
   displayName: string;
   type: string;
@@ -150,10 +151,37 @@ function proxyGatePickerEntries(draft: AccountDraft): Array<{
   health?: string | null;
   latencyMs?: number | null;
   message?: string | null;
-}> {
+  duplicateCount: number;
+  occupiedCount: number;
+  occupiedByOtherAccounts: boolean;
+};
+
+function proxyGateEntryOccupiedCount(
+  entry: Pick<ProxyGateEntry, "entryId" | "fingerprint">,
+  assignments: ProxyGateAssignment[],
+  excludedAccountId?: string | null
+): number {
+  const excluded = excludedAccountId?.toLocaleLowerCase();
+  return assignments.filter(
+    (assignment) =>
+      assignment.accountId.toLocaleLowerCase() !== excluded &&
+      (assignment.entryId === entry.entryId ||
+        assignment.fingerprint === entry.fingerprint)
+  ).length;
+}
+
+function proxyGatePickerEntries(draft: AccountModal): ProxyGatePickerEntry[] {
   const entries = draft.gateProbe?.entries?.length
     ? draft.gateProbe.entries
     : (draft.gateSnapshot?.entries ?? []);
+  const assignments = draft.gateSnapshot?.assignments ?? [];
+  const currentAccountId =
+    draft.kind === "rename"
+      ? proxyGateProviderAccountId(
+          draft.account.providerId,
+          draft.account.uuid
+        ).toLocaleLowerCase()
+      : null;
   const query = (draft.gateSearch ?? "").trim().toLocaleLowerCase();
   return [...entries]
     .filter((entry) => {
@@ -162,10 +190,33 @@ function proxyGatePickerEntries(draft: AccountDraft): Array<{
         .toLocaleLowerCase()
         .includes(query);
     })
+    .map((entry) => {
+      const occupiedCount = proxyGateEntryOccupiedCount(
+        entry,
+        assignments,
+        currentAccountId
+      );
+      return {
+        ...entry,
+        duplicateCount: Math.max(1, entry.duplicateCount ?? 1),
+        occupiedCount,
+        occupiedByOtherAccounts: occupiedCount > 0,
+      };
+    })
     .sort((left, right) => {
+      const selectable =
+        Number(!proxyGateEntryIsSelectable(draft, undefined, left)) -
+        Number(!proxyGateEntryIsSelectable(draft, undefined, right));
+      if (selectable !== 0) return selectable;
       const rank =
         proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
       if (rank !== 0) return rank;
+      const occupancy =
+        Number(left.occupiedByOtherAccounts) -
+        Number(right.occupiedByOtherAccounts);
+      if (occupancy !== 0) return occupancy;
+      const duplicates = left.duplicateCount - right.duplicateCount;
+      if (duplicates !== 0) return duplicates;
       const latency =
         (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
         (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
@@ -201,6 +252,57 @@ function proxyGateAccountNeedsExplicitGateChoice(
       isProxyGateEndpoint(draft.account.proxyUrl) &&
       (!assignment || proxyGateAccountNeedsRebind(draft, assignment))
   );
+}
+
+function proxyGateEntryIsSelectable(
+  draft: AccountModal,
+  assignment: ProxyGateAssignment | undefined,
+  entry: ProxyGatePickerEntry
+): boolean {
+  if (!entry.occupiedByOtherAccounts) return true;
+  return Boolean(
+    draft.kind === "rename" &&
+      assignment &&
+      !proxyGateAccountNeedsRebind(draft, assignment) &&
+      assignment.entryId === entry.entryId
+  );
+}
+
+function proxyGateResolveSelectedEntryId(
+  draft: AccountModal,
+  entries: ProxyGatePickerEntry[],
+  assignment: ProxyGateAssignment | undefined,
+  needsExplicitChoice: boolean
+): string {
+  const selected = entries.find(
+    (entry) => entry.entryId === draft.gateSelectedEntryId
+  );
+  if (selected && proxyGateEntryIsSelectable(draft, assignment, selected)) {
+    return selected.entryId;
+  }
+  if (!needsExplicitChoice && assignment) {
+    const current = entries.find((entry) => entry.entryId === assignment.entryId);
+    if (current && proxyGateEntryIsSelectable(draft, assignment, current)) {
+      return current.entryId;
+    }
+  }
+  if (needsExplicitChoice) return "";
+  return (
+    entries.find((entry) =>
+      proxyGateEntryIsSelectable(draft, assignment, entry)
+    )?.entryId ?? ""
+  );
+}
+
+function proxyGateEntryConflictText(entry: ProxyGatePickerEntry): string {
+  const labels: string[] = [];
+  if (entry.occupiedByOtherAccounts) {
+    labels.push(`已被 ${entry.occupiedCount} 个账号占用`);
+  }
+  if (entry.duplicateCount > 1) {
+    labels.push(`同链 ${entry.duplicateCount} 项`);
+  }
+  return labels.length ? ` · ${labels.join(" · ")}` : "";
 }
 
 type ProxyPoolNodeTestResult = {
@@ -4939,6 +5041,29 @@ async function openProxyGateBatchMigrationModal(
   if (batchModal.report) {
     batchModal.sourcePath = batchModal.report.poolSourcePath;
     batchModal.entryId = batchModal.report.entryId;
+  } else if (batchModal.gateSnapshot) {
+    const assignments = batchModal.gateSnapshot.assignments ?? [];
+    batchModal.entryId =
+      [...batchModal.gateSnapshot.entries]
+        .filter(
+          (entry) =>
+            proxyGateEntryOccupiedCount(entry, assignments) === 0 &&
+            entry.health !== "unavailable"
+        )
+        .sort((left, right) => {
+          const rank =
+            proxyGateHealthRank(left.health) -
+            proxyGateHealthRank(right.health);
+          if (rank !== 0) return rank;
+          const duplicates =
+            Math.max(1, left.duplicateCount ?? 1) -
+            Math.max(1, right.duplicateCount ?? 1);
+          if (duplicates !== 0) return duplicates;
+          const latency =
+            (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+            (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+          return latency || left.entryId.localeCompare(right.entryId);
+        })[0]?.entryId ?? "";
   }
   batchModal.loading = false;
   batchModal.error = [setupResult, gateResult, reportResult]
@@ -5186,21 +5311,17 @@ async function loadProxyGateForModal(currentModal: AccountModal): Promise<void> 
           )
         : undefined;
     const entries = proxyGatePickerEntries(currentModal);
-    if (proxyGateAccountNeedsExplicitGateChoice(currentModal, assignment)) {
-      if (
-        currentModal.gateSelectedEntryId &&
-        !entries.some(
-          (entry) => entry.entryId === currentModal.gateSelectedEntryId
-        )
-      ) {
-        currentModal.gateSelectedEntryId = undefined;
-      }
-    } else {
-      currentModal.gateSelectedEntryId =
-        currentModal.gateSelectedEntryId ??
-        assignment?.entryId ??
-        entries[0]?.entryId;
-    }
+    const needsExplicitChoice = proxyGateAccountNeedsExplicitGateChoice(
+      currentModal,
+      assignment
+    );
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
+        currentModal,
+        entries,
+        assignment,
+        needsExplicitChoice
+      ) || undefined;
     currentModal.gateError = errors.length ? errors.join("；") : null;
   } catch (err) {
     if (modal === currentModal) currentModal.gateError = String(err);
@@ -5397,10 +5518,33 @@ function renderProxyGateBatchMigrationModal(): string {
   const report = modal.report;
   const selectedSourcePath = modal.sourcePath;
   const selectedEntryId = modal.entryId;
-  const entryOptions = [...(modal.gateSnapshot?.entries ?? [])].sort((left, right) => {
-    const rank = proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
-    return rank || left.entryId.localeCompare(right.entryId);
-  });
+  const assignments = modal.gateSnapshot?.assignments ?? [];
+  const entryOptions = [...(modal.gateSnapshot?.entries ?? [])]
+    .map((entry) => ({
+      ...entry,
+      duplicateCount: Math.max(1, entry.duplicateCount ?? 1),
+      occupiedCount: proxyGateEntryOccupiedCount(entry, assignments),
+    }))
+    .sort((left, right) => {
+      const occupancy =
+        Number(left.occupiedCount > 0) - Number(right.occupiedCount > 0);
+      if (occupancy !== 0) return occupancy;
+      const rank =
+        proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
+      if (rank !== 0) return rank;
+      const duplicates = left.duplicateCount - right.duplicateCount;
+      if (duplicates !== 0) return duplicates;
+      const latency =
+        (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+        (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+      return latency || left.entryId.localeCompare(right.entryId);
+    });
+  const selectedEntryUsable = entryOptions.some(
+    (entry) =>
+      entry.entryId === selectedEntryId &&
+      entry.occupiedCount === 0 &&
+      entry.health !== "unavailable"
+  );
   const poolOptions = [
     ...(setup?.poolCandidates ?? []),
     ...(setup?.selectedPoolPath &&
@@ -5437,6 +5581,7 @@ function renderProxyGateBatchMigrationModal(): string {
     report?.eligibleAccounts
       .map((account) => {
         const result = resultByAccount.get(account.accountId);
+        const allocatedEntry = result?.allocatedEntry ?? account.allocatedEntry;
         return `<div class="proxy-gate-diagnostics-item ${
           result?.status === "failed"
             ? "error"
@@ -5449,6 +5594,7 @@ function renderProxyGateBatchMigrationModal(): string {
             <code>${escapeHtml(result?.status ?? "pending")}</code>
           </div>
           <div class="proxy-gate-diagnostics-detail">${escapeHtml(account.accountId)}</div>
+          ${allocatedEntry ? `<div class="proxy-gate-diagnostics-detail">目标入口：${escapeHtml(allocatedEntry.displayName)} · ${escapeHtml(allocatedEntry.entryId)} · ${escapeHtml(proxyGateHealthText(allocatedEntry.health, allocatedEntry.latencyMs))}${allocatedEntry.duplicateCount > 1 ? ` · 同链 ${allocatedEntry.duplicateCount} 项` : ""}</div>` : ""}
           ${result?.endpoint ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(result.endpoint)}</div>` : ""}
           ${result?.error ? `<div class="proxy-gate-diagnostics-hint">${escapeHtml(result.error)}</div>` : ""}
         </div>`;
@@ -5473,7 +5619,7 @@ function renderProxyGateBatchMigrationModal(): string {
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card settings-modal-card">
         <div class="modal-title">${tHtml("旧账号批量迁移到 Proxy Gate")}</div>
-        <div class="modal-hint">${tHtml("先选择 Gate 当前已生效的代理池来源和目标入口。预检只检查账号和来源；执行时逐账号绑定、校验并原子保存，失败账号不会阻断其他账号。")}</div>
+        <div class="modal-hint">${tHtml("先选择 Gate 当前已生效的代理池来源和首选空闲入口。预检会为每个账号分配不同的入口与静态代理链，并校验候选数量；执行时逐账号绑定、校验并原子保存，失败账号不会阻断其他账号。")}</div>
         <label class="setting-row" for="proxy-gate-batch-source">
           <span class="setting-label">${tHtml("代理池来源（必须明确选择）")}</span>
           <select id="proxy-gate-batch-source" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
@@ -5487,19 +5633,20 @@ function renderProxyGateBatchMigrationModal(): string {
           </select>
         </label>
         <label class="setting-row" for="proxy-gate-batch-entry">
-          <span class="setting-label">${tHtml("迁移目标入口（必须明确选择）")}</span>
+          <span class="setting-label">${tHtml("首选空闲入口（其余入口自动错开）")}</span>
           <select id="proxy-gate-batch-entry" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
             <option value="">${tHtml("请选择 Proxy Gate 入口")}</option>
             ${entryOptions
               .map(
                 (entry) =>
-                  `<option value="${escapeHtml(entry.entryId)}" ${entry.entryId === selectedEntryId ? "selected" : ""}>${escapeHtml(entry.displayName)} · ${escapeHtml(proxyGateHealthText(entry.health, entry.latencyMs))}</option>`
+                  `<option value="${escapeHtml(entry.entryId)}" ${entry.entryId === selectedEntryId ? "selected" : ""} ${entry.occupiedCount > 0 || entry.health === "unavailable" ? "disabled" : ""}>${escapeHtml(`${entry.displayName} · ${proxyGateHealthText(entry.health, entry.latencyMs)}${entry.occupiedCount > 0 ? ` · 已被 ${entry.occupiedCount} 个账号占用` : ""}${entry.duplicateCount > 1 ? ` · 同链 ${entry.duplicateCount} 项` : ""}`)}</option>`
               )
               .join("")}
           </select>
         </label>
+        ${!selectedEntryUsable && selectedEntryId ? `<div class="modal-hint">${tHtml("当前选择的首选入口已被占用或不可用，请改选未占用入口。")}</div>` : ""}
         <div class="modal-footer">
-          <button id="proxy-gate-batch-plan" class="btn primary" type="button" ${modal.busy || !selectedSourcePath || !selectedEntryId ? "disabled" : ""}>${modal.busy === "plan" ? t("检查中...") : t("生成预检报告")}</button>
+          <button id="proxy-gate-batch-plan" class="btn primary" type="button" ${modal.busy || !selectedSourcePath || !selectedEntryUsable ? "disabled" : ""}>${modal.busy === "plan" ? t("检查中...") : t("生成预检报告")}</button>
         </div>
         ${
           report
@@ -6115,12 +6262,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       gateAssignment
     );
     const gateEntries = proxyGatePickerEntries(modal);
-    const selectedGateEntryId = gateNeedsExplicitEntry
-      ? modal.gateSelectedEntryId ?? ""
-      : modal.gateSelectedEntryId ??
-        gateAssignment?.entryId ??
-        gateEntries[0]?.entryId ??
-        "";
+    const selectedGateEntryId = proxyGateResolveSelectedEntryId(
+      accountModal,
+      gateEntries,
+      gateAssignment,
+      gateNeedsExplicitEntry
+    );
+    const gateHasSelectableEntry = gateEntries.some((entry) =>
+      proxyGateEntryIsSelectable(accountModal, gateAssignment, entry)
+    );
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
@@ -6194,23 +6344,31 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ${modal.kind === "rename" && gateAssignment ? `<button id="proxy-gate-unassign" class="btn danger-outline mini-test-btn" type="button" ${modal.gateLoading || !gateAssignment.bindingValid ? "disabled" : ""}>解除绑定</button>` : ""}
                 </div>
                 <input id="modal-proxy-gate-search" class="modal-input" maxlength="120" placeholder="搜索入口名称、ID 或类型" value="${escapeHtml(modal.gateSearch ?? "")}" ${modal.gateLoading ? "disabled" : ""} />
-                <select id="modal-proxy-gate-select" class="modal-input" ${modal.gateLoading || gateEntries.length === 0 ? "disabled" : ""}>
+                <select id="modal-proxy-gate-select" class="modal-input" ${modal.gateLoading || !gateHasSelectableEntry ? "disabled" : ""}>
                   ${
                     gateEntries.length === 0
                       ? `<option value="">没有可选择的代理入口</option>`
+                      : !gateHasSelectableEntry
+                        ? `<option value="">全部入口已被其他账号占用，不能静默共享</option>`
                       : `${
                           gateNeedsExplicitEntry
                             ? `<option value=""${selectedGateEntryId ? "" : " selected"}>请选择一个入口重建绑定</option>`
                             : ""
                         }${gateEntries
                           .map(
-                            (entry) =>
-                              `<option value="${escapeHtml(entry.entryId)}"${entry.entryId === selectedGateEntryId ? " selected" : ""}>${escapeHtml(`${proxyGateHealthText(entry.health, entry.latencyMs)} · ${entry.displayName} · ${entry.type}`)}</option>`
+                            (entry) => {
+                              const selectable = proxyGateEntryIsSelectable(
+                                accountModal,
+                                gateAssignment,
+                                entry
+                              );
+                              return `<option value="${escapeHtml(entry.entryId)}"${entry.entryId === selectedGateEntryId ? " selected" : ""}${selectable ? "" : " disabled"}>${escapeHtml(`${proxyGateHealthText(entry.health, entry.latencyMs)} · ${entry.displayName} · ${entry.type}${proxyGateEntryConflictText(entry)}`)}</option>`;
+                            }
                           )
                           .join("")}`
                   }
                 </select>
-                <div class="modal-hint">${gateBindingMissing ? "Gate 快照中找不到该账号的旧绑定，账号保持 fail-closed。请明确选择一个入口重建绑定；不会回退直连。" : gateNeedsExplicitEntry ? "当前绑定已失效，请选择一个新入口重新绑定。" : creating ? "可用入口自动排在前面；创建时先完成绑定和预检，任一步失败都会回滚，不会生成直连账号。" : "可用入口自动排在前面；同一状态按握手延迟排序。保存后会把固定本地端点写入账号，并清空上游代理池字段。"}</div>
+                <div class="modal-hint">${!gateHasSelectableEntry && gateEntries.length > 0 ? "所有候选入口都已被其他账号占用。为避免账号共用出口，新增和重绑被阻止；请清理孤立绑定、更新代理池或先使用其他代理模式。" : gateBindingMissing ? "Gate 快照中找不到该账号的旧绑定，账号保持 fail-closed。请明确选择一个入口重建绑定；不会回退直连。" : gateNeedsExplicitEntry ? "当前绑定已失效，请选择一个未被其他账号占用的新入口重新绑定。" : creating ? "可用、未占用且同链重复少的入口自动排在前面；任一步失败都会回滚，不会生成直连账号。" : "入口按健康、占用、同链重复数和延迟排序；当前账号自身的绑定不计入占用。保存后会把固定本地端点写入账号，并清空上游代理池字段。"}</div>
                 ${modal.gateError ? `<div class="proxy-test-box err" role="alert">${escapeHtml(modal.gateError)}</div>` : ""}
                 ${modal.gateSuccess ? `<div class="proxy-test-box ok" role="status">${escapeHtml(modal.gateSuccess)}</div>` : ""}
                 ${renderProxyGateDiagnostics(
@@ -14883,19 +15041,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             currentModal.account.uuid
           )
         : undefined;
-    if (
-      currentModal.gateSelectedEntryId &&
-      !entries.some(
-        (entry) => entry.entryId === currentModal.gateSelectedEntryId
-      )
-    ) {
-      currentModal.gateSelectedEntryId = proxyGateAccountNeedsExplicitGateChoice(
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
         currentModal,
-        assignment
-      )
-        ? undefined
-        : entries[0]?.entryId;
-    }
+        entries,
+        assignment,
+        proxyGateAccountNeedsExplicitGateChoice(currentModal, assignment)
+      ) || undefined;
     render();
   });
 
@@ -14974,19 +15126,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             currentModal.account.uuid
           )
         : undefined;
-    if (
-      currentModal.gateSelectedEntryId &&
-      !entries.some(
-        (entry) => entry.entryId === currentModal.gateSelectedEntryId
-      )
-    ) {
-      currentModal.gateSelectedEntryId = proxyGateAccountNeedsExplicitGateChoice(
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
         currentModal,
-        assignment
-      )
-        ? undefined
-        : entries[0]?.entryId;
-    }
+        entries,
+        assignment,
+        proxyGateAccountNeedsExplicitGateChoice(currentModal, assignment)
+      ) || undefined;
     render();
   });
 
@@ -15893,7 +16039,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             const entryId = currentModal.gateSelectedEntryId;
             if (!entryId) {
               currentModal.gateError =
-                "请先检测并选择一个 Proxy Gate 入口";
+                "没有可用的未占用 Proxy Gate 入口；请检测代理池或清理其他账号的占用后再试";
+              return;
+            }
+            const targetEntry = proxyGatePickerEntries(currentModal).find(
+              (entry) => entry.entryId === entryId
+            );
+            if (
+              !targetEntry ||
+              !proxyGateEntryIsSelectable(currentModal, undefined, targetEntry)
+            ) {
+              currentModal.gateError =
+                "所选 Proxy Gate 入口已被其他账号占用；为避免共用出口，已阻止创建账号。请选择未占用入口。";
               return;
             }
             saved = await callCommand("add_account_with_proxy_gate", {
@@ -15964,6 +16121,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             if (!targetEntry?.fingerprint) {
               currentModal.gateError =
                 "所选入口缺少 fingerprint，请重新检测后再试";
+              return;
+            }
+            const bindingChanges =
+              !assignment ||
+              proxyGateAccountNeedsRebind(currentModal, assignment) ||
+              assignment.entryId !== entryId ||
+              assignment.fingerprint !== targetEntry.fingerprint;
+            if (
+              bindingChanges &&
+              !proxyGateEntryIsSelectable(
+                currentModal,
+                assignment,
+                targetEntry
+              )
+            ) {
+              currentModal.gateError =
+                "所选 Proxy Gate 入口已被其他账号占用；为避免共用出口，已阻止绑定。请选择未占用入口。";
               return;
             }
             if (!assignment) {

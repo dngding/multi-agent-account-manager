@@ -44,6 +44,18 @@ pub struct Assignment {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentConflictKind {
+    EntryId,
+    Fingerprint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignmentConflict<'a> {
+    pub kind: AssignmentConflictKind,
+    pub assignment: &'a Assignment,
+}
+
 impl Default for GateConfig {
     fn default() -> Self {
         Self {
@@ -139,6 +151,35 @@ impl GateConfig {
         (self.port_start..=self.port_end)
             .find(|port| !used.contains(port))
             .context("代理网关端口范围已用尽")
+    }
+
+    /// Reject sharing an upstream listener or an identical static proxy chain
+    /// with another account. Existing duplicates remain loadable so a repaired
+    /// Gate can safely start before those legacy bindings are migrated.
+    pub fn assignment_conflict<'a>(
+        &'a self,
+        account_id: &str,
+        entry_id: &str,
+        fingerprint: &str,
+    ) -> Option<AssignmentConflict<'a>> {
+        if let Some(assignment) = self.assignments.iter().find(|assignment| {
+            assignment.account_id != account_id && assignment.entry_id == entry_id
+        }) {
+            return Some(AssignmentConflict {
+                kind: AssignmentConflictKind::EntryId,
+                assignment,
+            });
+        }
+
+        self.assignments
+            .iter()
+            .find(|assignment| {
+                assignment.account_id != account_id && assignment.fingerprint == fingerprint
+            })
+            .map(|assignment| AssignmentConflict {
+                kind: AssignmentConflictKind::Fingerprint,
+                assignment,
+            })
     }
 
     pub fn resolve_pool_path(&mut self) -> Result<PathBuf> {
@@ -277,7 +318,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{atomic_write_json, Assignment, GateConfig};
+    use super::{atomic_write_json, Assignment, AssignmentConflictKind, GateConfig};
 
     fn assignment(account: &str, port: u16) -> Assignment {
         Assignment {
@@ -311,21 +352,91 @@ mod tests {
     }
 
     #[test]
-    fn atomically_replaces_json_file() {
+    fn assignment_conflicts_detect_entry_and_fingerprint_without_self_conflict() {
+        let config = GateConfig {
+            assignments: vec![
+                Assignment {
+                    account_id: "a".to_string(),
+                    entry_id: "entry-a".to_string(),
+                    fingerprint: "fingerprint-a".to_string(),
+                    label: "entry-a".to_string(),
+                    port: 19100,
+                },
+                Assignment {
+                    account_id: "b".to_string(),
+                    entry_id: "entry-b".to_string(),
+                    fingerprint: "fingerprint-b".to_string(),
+                    label: "entry-b".to_string(),
+                    port: 19101,
+                },
+            ],
+            ..GateConfig::default()
+        };
+
+        let entry_conflict = config
+            .assignment_conflict("new", "entry-a", "fingerprint-new")
+            .unwrap();
+        assert_eq!(entry_conflict.kind, AssignmentConflictKind::EntryId);
+        assert_eq!(entry_conflict.assignment.account_id, "a");
+
+        let fingerprint_conflict = config
+            .assignment_conflict("new", "entry-new", "fingerprint-b")
+            .unwrap();
+        assert_eq!(
+            fingerprint_conflict.kind,
+            AssignmentConflictKind::Fingerprint
+        );
+        assert_eq!(fingerprint_conflict.assignment.account_id, "b");
+
+        assert!(config
+            .assignment_conflict("a", "entry-a", "fingerprint-a")
+            .is_none());
+    }
+
+    #[test]
+    fn historical_duplicate_assignments_still_load_for_repair() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory =
-            std::env::temp_dir().join(format!("proxy-gate-config-atomic-{nonce}"));
+            std::env::temp_dir().join(format!("proxy-gate-config-legacy-duplicate-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("proxy-gate.json");
+        let config = GateConfig {
+            assignments: vec![assignment("a", 19100), assignment("b", 19101)],
+            ..GateConfig::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = GateConfig::load(&path).unwrap();
+
+        assert_eq!(loaded.assignments.len(), 2);
+        assert_eq!(
+            loaded.assignments[0].entry_id,
+            loaded.assignments[1].entry_id
+        );
+        assert_eq!(
+            loaded.assignments[0].fingerprint,
+            loaded.assignments[1].fingerprint
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn atomically_replaces_json_file() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("proxy-gate-config-atomic-{nonce}"));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("proxy-gate.json");
         fs::write(&path, br#"{"old":true}"#).unwrap();
 
         atomic_write_json(&path, &serde_json::json!({"new": true})).unwrap();
 
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value, serde_json::json!({"new": true}));
         assert_eq!(
             fs::read_dir(&directory).unwrap().count(),

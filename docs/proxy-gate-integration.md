@@ -165,7 +165,7 @@ Gate 按 `healthIntervalSeconds` 热重载 `sidecar.yaml`：
 代理设置中明确重新选择入口，摘要确认不会批量改绑，也不会把账号随机切换到新入口。
 
 受影响账号会直接显示为可点击入口。账号弹窗不会自动选中第一个新入口；用户选择后，
-叠号通过 `assignment.assign.precondition.v1` 能力协商发起原子重绑。Gate 在同一
+叠号同时要求 `assignment.unique.v1` 和 `assignment.assign.precondition.v1` 能力。前者保证新增、重绑和批量迁移不能复用其他账号的入口或相同静态代理链；后者用于原子重绑。Gate 在同一
 mutation lock 内校验当前代理池来源、revision、旧 assignment 的
 `entryId + fingerprint + port`，成功后复用原本地固定端口并一次性替换绑定。
 能力与 instance 会在实际 mutation 的同一条控制连接中再次校验；旧 Gate 缺少

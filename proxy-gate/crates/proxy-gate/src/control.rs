@@ -23,6 +23,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub const SCHEMA_VERSION: u64 = 1;
 const ASSIGNMENT_PRECONDITION_V1: &str = "assignment.assign.precondition.v1";
 const ASSIGNMENT_UNASSIGN_PRECONDITION_V1: &str = "assignment.unassign.precondition.v1";
+const ASSIGNMENT_UNIQUE_V1: &str = "assignment.unique.v1";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -622,6 +623,7 @@ async fn hello_result(context: &ServerContext) -> Value {
         "capabilities": [
             ASSIGNMENT_PRECONDITION_V1,
             ASSIGNMENT_UNASSIGN_PRECONDITION_V1,
+            ASSIGNMENT_UNIQUE_V1,
         ],
     })
 }
@@ -774,6 +776,7 @@ fn gateway_failure(error: GatewayError) -> RpcFailure {
             "PG-BINDING-001" => "PG-BINDING-001",
             "PG-BINDING-002" => "PG-BINDING-002",
             "PG-BINDING-003" => "PG-BINDING-003",
+            "PG-BINDING-004" => "PG-BINDING-004",
             "PG-PORT-001" => "PG-PORT-001",
             _ => PG_PROTO_001,
         },
@@ -882,16 +885,27 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::{
-        constant_time_eq, read_frame_limited, ControlDescriptor, ControlServer, MAX_FRAME_BYTES,
+        constant_time_eq, gateway_failure, read_frame_limited, ControlDescriptor, ControlServer,
+        MAX_FRAME_BYTES,
     };
     use crate::config::GateConfig;
-    use crate::gateway::Gateway;
+    use crate::gateway::{Gateway, GatewayError};
 
     #[test]
     fn constant_time_comparison_matches_regular_comparison() {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreu"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn assignment_uniqueness_error_keeps_pg_code() {
+        let failure = gateway_failure(GatewayError::new(
+            "PG-BINDING-004",
+            "upstream assignment conflict",
+        ));
+        assert_eq!(failure.rpc_code, -32003);
+        assert_eq!(failure.code, "PG-BINDING-004");
     }
 
     #[tokio::test]
@@ -981,7 +995,8 @@ mod tests {
             first["result"]["capabilities"],
             json!([
                 "assignment.assign.precondition.v1",
-                "assignment.unassign.precondition.v1"
+                "assignment.unassign.precondition.v1",
+                "assignment.unique.v1"
             ])
         );
         assert!(second["result"].get("assignments").is_some());

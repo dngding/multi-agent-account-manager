@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
+pub const MIGRATION_SCHEMA_VERSION: u32 = 2;
 pub const MIGRATION_STATE_FILE: &str = "proxy-gate-batch-migration.json";
 static MIGRATION_OPERATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -93,6 +93,37 @@ fn acquire_named_mutex(data_dir: &Path) -> Result<usize, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProxyGateMigrationEntry {
+  pub entry_id: String,
+  pub fingerprint: String,
+  pub display_name: String,
+  pub health: Option<String>,
+  pub latency_ms: Option<u64>,
+  #[serde(default = "default_duplicate_count")]
+  pub duplicate_count: usize,
+}
+
+fn default_duplicate_count() -> usize {
+  1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGateMigrationAllocation {
+  pub account_id: String,
+  pub entry: ProxyGateMigrationEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyGateMigrationAllocationResult {
+  pub allocations: Vec<ProxyGateMigrationAllocation>,
+  pub exhausted_account_ids: Vec<String>,
+  pub preferred_entry_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyGateMigrationAccount {
   pub account_id: String,
   pub provider_id: String,
@@ -100,6 +131,8 @@ pub struct ProxyGateMigrationAccount {
   pub alias: String,
   pub current_mode: String,
   pub baseline_fingerprint: String,
+  #[serde(default)]
+  pub allocated_entry: Option<ProxyGateMigrationEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +155,8 @@ pub struct ProxyGateMigrationResult {
   pub alias: String,
   pub status: String,
   pub endpoint: Option<String>,
+  #[serde(default)]
+  pub allocated_entry: Option<ProxyGateMigrationEntry>,
   pub error: Option<String>,
 }
 
@@ -180,6 +215,93 @@ pub fn baseline_fingerprint(account: &AccountRecord) -> String {
   format!("sha256:{:x}", hasher.finalize())
 }
 
+pub fn allocate_unique_entries(
+  account_ids: &[String],
+  candidates: &[ProxyGateMigrationEntry],
+  occupied_entry_ids: &[String],
+  occupied_fingerprints: &[String],
+  preferred_entry_id: &str,
+) -> ProxyGateMigrationAllocationResult {
+  let occupied_entry_ids = occupied_entry_ids
+    .iter()
+    .map(String::as_str)
+    .collect::<std::collections::HashSet<_>>();
+  let mut occupied_fingerprints = occupied_fingerprints
+    .iter()
+    .cloned()
+    .collect::<std::collections::HashSet<_>>();
+  let preferred_entry_id = preferred_entry_id.trim();
+
+  let mut candidates = candidates
+    .iter()
+    .filter(|entry| {
+      !entry.entry_id.trim().is_empty()
+        && !entry.fingerprint.trim().is_empty()
+        && matches!(entry.health.as_deref(), Some("available" | "handshake_only"))
+        && !occupied_entry_ids.contains(entry.entry_id.as_str())
+        && !occupied_fingerprints.contains(entry.fingerprint.as_str())
+    })
+    .cloned()
+    .collect::<Vec<_>>();
+  candidates.sort_by(|left, right| {
+    let preferred =
+      (left.entry_id != preferred_entry_id).cmp(&(right.entry_id != preferred_entry_id));
+    preferred
+      .then(
+        health_rank(left.health.as_deref())
+          .cmp(&health_rank(right.health.as_deref())),
+      )
+      .then(left.duplicate_count.cmp(&right.duplicate_count))
+      .then_with(|| {
+        left
+          .latency_ms
+          .unwrap_or(u64::MAX)
+          .cmp(&right.latency_ms.unwrap_or(u64::MAX))
+      })
+      .then_with(|| left.entry_id.cmp(&right.entry_id))
+  });
+
+  let mut used_entry_ids = std::collections::HashSet::new();
+  let mut unique_candidates = Vec::new();
+  for entry in candidates {
+    if occupied_fingerprints.insert(entry.fingerprint.clone())
+      && used_entry_ids.insert(entry.entry_id.clone())
+    {
+      unique_candidates.push(entry);
+    }
+  }
+  let preferred_entry_available = unique_candidates
+    .iter()
+    .any(|entry| entry.entry_id == preferred_entry_id);
+
+  let mut allocations = Vec::new();
+  let mut exhausted_account_ids = Vec::new();
+  for (index, account_id) in account_ids.iter().enumerate() {
+    match unique_candidates.get(index) {
+      Some(entry) => allocations.push(ProxyGateMigrationAllocation {
+        account_id: account_id.clone(),
+        entry: entry.clone(),
+      }),
+      None => exhausted_account_ids.push(account_id.clone()),
+    }
+  }
+
+  ProxyGateMigrationAllocationResult {
+    allocations,
+    exhausted_account_ids,
+    preferred_entry_available,
+  }
+}
+
+fn health_rank(health: Option<&str>) -> u8 {
+  match health {
+    Some("available") => 0,
+    Some("handshake_only") => 1,
+    Some("unavailable") => 3,
+    _ => 2,
+  }
+}
+
 pub fn account_mode(
   account: &AccountRecord,
   assignment: Option<&ProxyGateAssignment>,
@@ -208,8 +330,6 @@ pub fn classify_account(
   account: &AccountRecord,
   assignments: &[ProxyGateAssignment],
   is_gate_endpoint: bool,
-  target_entry_id: &str,
-  target_fingerprint: &str,
 ) -> Result<ProxyGateMigrationAccount, ProxyGateMigrationIssue> {
   let id = account_id(account.provider_id.as_str(), &account.uuid);
   let assignment = assignments
@@ -251,36 +371,14 @@ pub fn classify_account(
       ));
     }
     "orphan_binding" => {
-      let Some(assignment) = assignment else {
-        return Err(issue(
-          "ORPHAN_GATE_BINDING",
-          "Gate 中存在账号绑定，但无法读取对应绑定详情。",
-        ));
-      };
-      if !assignment.binding_valid {
-        return Err(issue(
-          "ORPHAN_GATE_BINDING_INVALID",
-          "账号存在失效的孤立 Gate 绑定，需先人工核对。",
-        ));
-      }
-      if assignment.entry_id != target_entry_id
-        || assignment.fingerprint != target_fingerprint
-      {
-        return Err(issue(
-          "ORPHAN_GATE_BINDING_OTHER_ENTRY",
-          "账号已有其他入口的孤立 Gate 绑定，未自动改绑。",
-        ));
-      }
+      return Err(issue(
+        "ORPHAN_GATE_BINDING",
+        "Gate 中存在账号绑定，但账号当前未使用 Gate 端点；请先人工核对或清理，批量迁移不会自动复用。",
+      ));
     }
     _ => {}
   }
 
-  if target_entry_id.trim().is_empty() || target_fingerprint.trim().is_empty() {
-    return Err(issue(
-      "TARGET_ENTRY_INVALID",
-      "目标 Gate 入口或 fingerprint 为空。",
-    ));
-  }
   Ok(ProxyGateMigrationAccount {
     account_id: id,
     provider_id: account.provider_id.as_str().to_string(),
@@ -288,6 +386,7 @@ pub fn classify_account(
     alias: account.alias.clone(),
     current_mode: mode.to_string(),
     baseline_fingerprint: baseline_fingerprint(account),
+    allocated_entry: None,
   })
 }
 
@@ -358,6 +457,9 @@ pub fn load_report(
   let bytes = fs::read(&path).map_err(|error| format!("无法读取批量迁移状态：{error}"))?;
   let report = serde_json::from_slice::<ProxyGateMigrationReport>(&bytes)
     .map_err(|error| format!("批量迁移状态格式无效：{error}"))?;
+  if report.schema_version == 1 {
+    return Err("MIGRATION_PLAN_OUTDATED: 批量迁移计划格式已升级，请重新生成预检计划".to_string());
+  }
   if report.schema_version != MIGRATION_SCHEMA_VERSION {
     return Err(format!(
       "不支持的批量迁移状态版本：{}",
@@ -444,6 +546,22 @@ mod tests {
     }
   }
 
+  fn entry(
+    entry_id: &str,
+    fingerprint: &str,
+    health: &str,
+    latency_ms: u64,
+  ) -> ProxyGateMigrationEntry {
+    ProxyGateMigrationEntry {
+      entry_id: entry_id.to_string(),
+      fingerprint: fingerprint.to_string(),
+      display_name: entry_id.to_string(),
+      health: Some(health.to_string()),
+      latency_ms: Some(latency_ms),
+      duplicate_count: 1,
+    }
+  }
+
   #[test]
   fn unassigned_manual_and_pool_accounts_are_candidates() {
     for (proxy, pool) in [
@@ -451,46 +569,25 @@ mod tests {
       (Some("http://127.0.0.1:7890"), None),
       (None, Some("pool")),
     ] {
-      let candidate =
-        classify_account(&account(proxy, pool), &[], false, "entry", "fingerprint").unwrap();
+      let candidate = classify_account(&account(proxy, pool), &[], false).unwrap();
       assert_ne!(candidate.current_mode, "gate");
+      assert!(candidate.allocated_entry.is_none());
     }
   }
 
   #[test]
-  fn gate_missing_is_ineligible_and_same_target_orphan_can_be_repaired() {
-    let missing = classify_account(
-      &account(Some("http://127.0.0.1:19100"), None),
-      &[],
-      true,
-      "entry",
-      "fingerprint",
-    )
-    .unwrap_err();
+  fn gate_missing_and_orphan_bindings_are_ineligible() {
+    let missing =
+      classify_account(&account(Some("http://127.0.0.1:19100"), None), &[], true).unwrap_err();
     assert_eq!(missing.code, "GATE_BINDING_MISSING");
 
     let orphan = classify_account(
       &account(Some("http://127.0.0.1:7890"), None),
       &[assignment()],
       false,
-      "entry",
-      "fingerprint",
-    )
-    .unwrap();
-    assert_eq!(orphan.current_mode, "orphan_binding");
-  }
-
-  #[test]
-  fn orphan_binding_for_another_entry_is_ineligible() {
-    let issue = classify_account(
-      &account(Some("http://127.0.0.1:7890"), None),
-      &[assignment()],
-      false,
-      "other-entry",
-      "fingerprint",
     )
     .unwrap_err();
-    assert_eq!(issue.code, "ORPHAN_GATE_BINDING_OTHER_ENTRY");
+    assert_eq!(orphan.code, "ORPHAN_GATE_BINDING");
   }
 
   #[test]
@@ -499,8 +596,6 @@ mod tests {
       &account(Some("http://127.0.0.1:19100"), None),
       &[assignment()],
       true,
-      "entry",
-      "fingerprint",
     )
     .unwrap_err();
     assert_eq!(issue.code, "ALREADY_GATE");
@@ -521,5 +616,139 @@ mod tests {
     assert!(try_acquire_operation(&data_dir).is_err());
     drop(first);
     assert!(try_acquire_operation(&data_dir).is_ok());
+  }
+
+  #[test]
+  fn allocation_prefers_free_entries_and_skips_occupied_exits() {
+    let accounts = vec!["muse:a".to_string(), "muse:b".to_string()];
+    let candidates = vec![
+      entry("socks5:7901", "fp-used", "available", 10),
+      entry("socks5:7902", "fp-fast", "available", 50),
+      entry("socks5:7903", "fp-slow", "available", 100),
+    ];
+    let result = allocate_unique_entries(
+      &accounts,
+      &candidates,
+      &["socks5:7901".to_string()],
+      &[],
+      "socks5:7903",
+    );
+
+    assert!(result.preferred_entry_available);
+    assert_eq!(result.allocations.len(), 2);
+    assert_eq!(result.allocations[0].entry.entry_id, "socks5:7903");
+    assert_eq!(result.allocations[1].entry.entry_id, "socks5:7902");
+    assert!(result.exhausted_account_ids.is_empty());
+  }
+
+  #[test]
+  fn allocation_treats_same_fingerprint_as_one_exit() {
+    let accounts = vec!["muse:a".to_string(), "muse:b".to_string()];
+    let mut first = entry("socks5:7901", "same-chain", "available", 20);
+    first.duplicate_count = 2;
+    let mut second = entry("socks5:7902", "same-chain", "available", 10);
+    second.duplicate_count = 2;
+    let candidates = vec![
+      first,
+      second,
+      entry("socks5:7903", "other-chain", "available", 100),
+    ];
+
+    let result = allocate_unique_entries(&accounts, &candidates, &[], &[], "socks5:7901");
+
+    assert_eq!(result.allocations.len(), 2);
+    assert_eq!(result.allocations[0].entry.entry_id, "socks5:7901");
+    assert_eq!(result.allocations[1].entry.entry_id, "socks5:7903");
+    assert!(result.exhausted_account_ids.is_empty());
+  }
+
+  #[test]
+  fn allocation_honors_preferred_entry_before_health_rank() {
+    let accounts = vec!["muse:a".to_string(), "muse:b".to_string()];
+    let candidates = vec![
+      entry("socks5:7901", "preferred-chain", "handshake_only", 20),
+      entry("socks5:7902", "faster-chain", "available", 10),
+    ];
+
+    let result = allocate_unique_entries(
+      &accounts,
+      &candidates,
+      &[],
+      &[],
+      "socks5:7901",
+    );
+
+    assert!(result.preferred_entry_available);
+    assert_eq!(result.allocations[0].entry.entry_id, "socks5:7901");
+    assert_eq!(result.allocations[1].entry.entry_id, "socks5:7902");
+  }
+
+  #[test]
+  fn allocation_reports_accounts_when_unique_exits_run_out() {
+    let accounts = vec![
+      "muse:a".to_string(),
+      "muse:b".to_string(),
+      "muse:c".to_string(),
+    ];
+    let candidates = vec![entry("socks5:7901", "only-chain", "handshake_only", 10)];
+
+    let result = allocate_unique_entries(&accounts, &candidates, &[], &[], "socks5:7901");
+
+    assert_eq!(result.allocations.len(), 1);
+    assert_eq!(
+      result.exhausted_account_ids,
+      vec!["muse:b".to_string(), "muse:c".to_string()]
+    );
+  }
+
+  #[test]
+  fn allocation_marks_occupied_preferred_entry_unavailable() {
+    let accounts = vec!["muse:a".to_string()];
+    let candidates = vec![entry("socks5:7901", "preferred", "available", 10)];
+
+    let result = allocate_unique_entries(
+      &accounts,
+      &candidates,
+      &[],
+      &["preferred".to_string()],
+      "socks5:7901",
+    );
+
+    assert!(!result.preferred_entry_available);
+    assert!(result.allocations.is_empty());
+    assert_eq!(result.exhausted_account_ids, accounts);
+  }
+
+  #[test]
+  fn allocation_skips_unavailable_preferred_entry() {
+    let accounts = vec!["muse:a".to_string()];
+    let candidates = vec![
+      entry("socks5:7901", "preferred", "unavailable", 10),
+      entry("socks5:7902", "fallback", "available", 100),
+    ];
+
+    let result = allocate_unique_entries(
+      &accounts,
+      &candidates,
+      &[],
+      &[],
+      "socks5:7901",
+    );
+
+    assert!(!result.preferred_entry_available);
+    assert_eq!(result.allocations.len(), 1);
+    assert_eq!(result.allocations[0].entry.entry_id, "socks5:7902");
+  }
+
+  #[test]
+  fn migration_entry_serializes_reserved_probe_fields() {
+    let mut value = entry("socks5:7901", "chain", "available", 20);
+    value.duplicate_count = 3;
+
+    let json = serde_json::to_value(value).unwrap();
+
+    assert_eq!(json["entryId"], "socks5:7901");
+    assert_eq!(json["fingerprint"], "chain");
+    assert_eq!(json["duplicateCount"], 3);
   }
 }

@@ -123,6 +123,7 @@ export interface ProxyGateEntry {
   displayName: string;
   type: string;
   fingerprint: string;
+  duplicateCount?: number | null;
   chainDepth?: number | null;
   health?: string | null;
   latencyMs?: number | null;
@@ -225,6 +226,7 @@ export interface ProxyGateProbeEntry {
   type: string;
   proxyUrl: string;
   fingerprint: string;
+  duplicateCount?: number | null;
   chainDepth?: number | null;
   health: string;
   latencyMs: number;
@@ -313,6 +315,15 @@ export interface ProxyGateOrphanCleanupResult {
   message: string;
 }
 
+export interface ProxyGateMigrationEntry {
+  entryId: string;
+  fingerprint: string;
+  displayName: string;
+  health?: string | null;
+  latencyMs?: number | null;
+  duplicateCount: number;
+}
+
 export interface ProxyGateMigrationAccount {
   accountId: string;
   providerId: ProviderId;
@@ -320,6 +331,7 @@ export interface ProxyGateMigrationAccount {
   alias: string;
   currentMode: "gate" | "pool" | "manual" | "unassigned" | "conflict" | "orphan_binding";
   baselineFingerprint: string;
+  allocatedEntry?: ProxyGateMigrationEntry | null;
 }
 
 export interface ProxyGateMigrationIssue {
@@ -338,6 +350,7 @@ export interface ProxyGateMigrationResult {
   alias: string;
   status: "pending" | "running" | "migrated" | "failed";
   endpoint?: string | null;
+  allocatedEntry?: ProxyGateMigrationEntry | null;
   error?: string | null;
 }
 

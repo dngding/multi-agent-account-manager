@@ -26,6 +26,7 @@ const CONTROL_PROTOCOL_VERSION: u64 = 1;
 const CONTROL_SCHEMA_VERSION: u64 = 1;
 const ASSIGNMENT_PRECONDITION_V1: &str = "assignment.assign.precondition.v1";
 const ASSIGNMENT_UNASSIGN_PRECONDITION_V1: &str = "assignment.unassign.precondition.v1";
+const ASSIGNMENT_UNIQUE_V1: &str = "assignment.unique.v1";
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROXY_POOL_REVISION_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROXY_POOL_DIFF_ENTRIES: usize = 4096;
@@ -56,6 +57,7 @@ pub struct ProxyGateEntry {
   pub display_name: String,
   pub r#type: String,
   pub fingerprint: String,
+  pub duplicate_count: usize,
   pub chain_depth: Option<u8>,
   pub health: Option<String>,
   pub latency_ms: Option<u64>,
@@ -274,6 +276,7 @@ pub struct ProxyGateProbeEntry {
   pub r#type: String,
   pub proxy_url: String,
   pub fingerprint: String,
+  pub duplicate_count: usize,
   pub chain_depth: Option<u8>,
   pub health: String,
   pub latency_ms: u64,
@@ -1670,6 +1673,7 @@ impl ProxyGateAdapter {
           r#type: proxy_type(&entry.proxy_url),
           proxy_url: entry.proxy_url.clone(),
           fingerprint: entry.fingerprint.clone(),
+          duplicate_count: entry.duplicate_count,
           chain_depth: None,
           health: health.status,
           latency_ms: health.latency_ms,
@@ -1942,15 +1946,17 @@ impl ProxyGateAdapter {
     if let Some(precondition) = precondition.as_ref() {
       params.insert("precondition".to_string(), precondition.clone());
     }
-    let required_capability = precondition
-      .as_ref()
-      .map(|_| ASSIGNMENT_PRECONDITION_V1);
-    let value = self.rpc_call_with_required_capability(
+    let required_capabilities = if precondition.is_some() {
+      vec![ASSIGNMENT_UNIQUE_V1, ASSIGNMENT_PRECONDITION_V1]
+    } else {
+      vec![ASSIGNMENT_UNIQUE_V1]
+    };
+    let value = self.rpc_call_with_required_capabilities(
       descriptor,
       "assignment.assign",
       params,
       CONTROL_PROBE_TIMEOUT,
-      required_capability,
+      &required_capabilities,
     )?;
     let output: AssignOutput = serde_json::from_value(value)
       .map_err(|error| format!("Proxy Gate 绑定结果格式无效：{error}"))?;
@@ -2164,6 +2170,24 @@ impl ProxyGateAdapter {
     timeout: Duration,
     required_capability: Option<&str>,
   ) -> Result<Value, String> {
+    let required_capabilities = required_capability.into_iter().collect::<Vec<_>>();
+    self.rpc_call_with_required_capabilities(
+      descriptor,
+      method,
+      params,
+      timeout,
+      &required_capabilities,
+    )
+  }
+
+  fn rpc_call_with_required_capabilities(
+    &self,
+    descriptor: &ControlDescriptor,
+    method: &str,
+    params: Map<String, Value>,
+    timeout: Duration,
+    required_capabilities: &[&str],
+  ) -> Result<Value, String> {
     descriptor.validate()?;
     if !matches!(
       method,
@@ -2201,13 +2225,22 @@ impl ProxyGateAdapter {
     if protocol != "PGCP/1" || instance_id != descriptor.instance_id {
       return Err("Proxy Gate 控制面 hello 身份不匹配".to_string());
     }
-    if required_capability
-      .is_some_and(|required| !control_hello_capabilities(&hello).contains(required))
+    let capabilities = control_hello_capabilities(&hello);
+    if let Some(required) = required_capabilities
+      .iter()
+      .find(|required| !capabilities.contains(**required))
     {
-      return Err(
-        "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子操作，请升级 Gate"
-          .to_string(),
-      );
+      return Err(if *required == ASSIGNMENT_PRECONDITION_V1 {
+        "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子重绑，请升级 Gate"
+          .to_string()
+      } else if *required == ASSIGNMENT_UNASSIGN_PRECONDITION_V1 {
+        "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子解绑，请升级 Gate"
+          .to_string()
+      } else {
+        format!(
+          "PROXY_GATE_UNIQUE_ASSIGNMENT_UNSUPPORTED: 当前 Gate 不支持代理出口硬去重（缺少 {required}），请升级 Gate"
+        )
+      });
     }
 
     let read_timeout = if timeout > CONTROL_READ_TIMEOUT {
@@ -2732,6 +2765,12 @@ struct PoolEntry {
   label: String,
   proxy_url: String,
   fingerprint: String,
+  #[serde(default = "default_duplicate_count")]
+  duplicate_count: usize,
+}
+
+fn default_duplicate_count() -> usize {
+  1
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3219,6 +3258,7 @@ fn apply_probe_output(snapshot: &mut ProxyGateProbeSnapshot, parsed: ProbeOutput
         r#type: proxy_type(&entry.proxy_url),
         proxy_url: entry.proxy_url.clone(),
         fingerprint: entry.fingerprint.clone(),
+        duplicate_count: entry.duplicate_count,
         chain_depth: None,
         health: health.status,
         latency_ms: health.latency_ms,
@@ -3575,6 +3615,7 @@ fn entries_from_pool(
         display_name: entry.label.clone(),
         r#type: proxy_type(&entry.proxy_url),
         fingerprint: entry.fingerprint.clone(),
+        duplicate_count: entry.duplicate_count,
         chain_depth: None,
         health: runtime.and_then(|item| item.health.clone()),
         latency_ms: runtime.and_then(|item| item.latency_ms),
@@ -4206,6 +4247,7 @@ mod tests {
         display_name: String::new(),
         r#type: "socks5".to_string(),
         fingerprint: String::new(),
+        duplicate_count: 1,
         chain_depth: None,
         health: None,
         latency_ms: None,
@@ -4216,6 +4258,7 @@ mod tests {
         display_name: String::new(),
         r#type: "socks5".to_string(),
         fingerprint: String::new(),
+        duplicate_count: 1,
         chain_depth: None,
         health: Some("handshake_only".to_string()),
         latency_ms: Some(50),
@@ -4226,6 +4269,7 @@ mod tests {
         display_name: String::new(),
         r#type: "socks5".to_string(),
         fingerprint: String::new(),
+        duplicate_count: 1,
         chain_depth: None,
         health: Some("available".to_string()),
         latency_ms: Some(80),
