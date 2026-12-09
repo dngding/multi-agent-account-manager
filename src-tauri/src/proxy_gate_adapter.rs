@@ -32,12 +32,12 @@ const MAX_PROXY_POOL_REVISION_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PROXY_POOL_DIFF_ENTRIES: usize = 4096;
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_RETRY_DELAY: Duration = Duration::from_millis(75);
 const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(30);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
-const SETUP_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const SETUP_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_SETUP_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

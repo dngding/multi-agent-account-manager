@@ -20,7 +20,7 @@ use crate::config::{atomic_write_json, Assignment, AssignmentConflictKind, GateC
 
 const MAX_PROXY_REQUEST_BYTES: usize = 16 * 1024;
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const HEALTH_CONCURRENCY: usize = 16;
+const HEALTH_CONCURRENCY: usize = 32;
 const PG_POOL_001: &str = "PG-POOL-001";
 const PG_POOL_002: &str = "PG-POOL-002";
 const PG_POOL_003: &str = "PG-POOL-003";
