@@ -33,11 +33,41 @@ const MAX_PROXY_POOL_DIFF_ENTRIES: usize = 4096;
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+const CONTROL_RETRY_DELAY: Duration = Duration::from_millis(75);
 const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(30);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_SETUP_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ControlCallError {
+  message: String,
+  retryable_transport: bool,
+}
+
+impl ControlCallError {
+  fn transport(message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      retryable_transport: true,
+    }
+  }
+
+  fn protocol(message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      retryable_transport: false,
+    }
+  }
+}
+
+fn is_read_only_control_method(method: &str) -> bool {
+  matches!(
+    method,
+    "system.snapshot" | "status.get" | "pool.inspect" | "pool.probe"
+  )
+}
 
 fn control_hello_capabilities(response: &Value) -> HashSet<String> {
   response
@@ -1411,6 +1441,11 @@ impl ProxyGateAdapter {
       );
     }
 
+    if report.running {
+      if let Ok(descriptor) = self.read_control_descriptor() {
+        report.control_instance_id = Some(descriptor.instance_id);
+      }
+    }
     report.healthy = !report.items.iter().any(|item| item.severity == "error");
     report
   }
@@ -1909,10 +1944,10 @@ impl ProxyGateAdapter {
     let _operation = self.lock_operation()?;
     self.start_locked()?;
     let descriptor = self.require_live_descriptor()?;
-    if self
-      .probe_control_hello(&descriptor)?
-      .contains(ASSIGNMENT_PRECONDITION_V1)
-    {
+    let capabilities = self
+      .probe_control_hello(&descriptor)
+      .map_err(|error| error.message)?;
+    if capabilities.contains(ASSIGNMENT_PRECONDITION_V1) {
       Ok(())
     } else {
       Err(
@@ -2110,9 +2145,18 @@ impl ProxyGateAdapter {
   }
 
   fn live_descriptor(&self) -> Result<ControlDescriptor, String> {
-    let descriptor = self.read_control_descriptor()?;
-    self.probe_control_hello(&descriptor)?;
-    Ok(descriptor)
+    for attempt in 0..2 {
+      let descriptor = self.read_control_descriptor()?;
+      match self.probe_control_hello(&descriptor) {
+        Ok(_) => return Ok(descriptor),
+        Err(error) if attempt == 0 && error.retryable_transport => {
+          std::thread::sleep(CONTROL_RETRY_DELAY);
+          continue;
+        }
+        Err(error) => return Err(error.message),
+      }
+    }
+    unreachable!("the descriptor retry loop always returns")
   }
 
   fn read_control_descriptor(&self) -> Result<ControlDescriptor, String> {
@@ -2125,7 +2169,10 @@ impl ProxyGateAdapter {
     Ok(descriptor)
   }
 
-  fn probe_control_hello(&self, descriptor: &ControlDescriptor) -> Result<HashSet<String>, String> {
+  fn probe_control_hello(
+    &self,
+    descriptor: &ControlDescriptor,
+  ) -> Result<HashSet<String>, ControlCallError> {
     let mut stream = connect_control(descriptor)?;
     write_json_line(
       &mut stream,
@@ -2147,7 +2194,9 @@ impl ProxyGateAdapter {
       .and_then(Value::as_str)
       .unwrap_or_default();
     if protocol != "PGCP/1" || instance_id != descriptor.instance_id {
-      return Err("Proxy Gate 控制面 hello 身份不匹配".to_string());
+      return Err(ControlCallError::protocol(
+        "Proxy Gate 控制面 hello 身份不匹配",
+      ));
     }
     Ok(control_hello_capabilities(&response))
   }
@@ -2188,7 +2237,65 @@ impl ProxyGateAdapter {
     timeout: Duration,
     required_capabilities: &[&str],
   ) -> Result<Value, String> {
-    descriptor.validate()?;
+    let read_timeout = timeout.max(CONTROL_READ_TIMEOUT);
+    self.rpc_call_with_timeout_and_retry(
+      descriptor,
+      method,
+      params,
+      read_timeout,
+      required_capabilities,
+    )
+  }
+
+  fn rpc_call_with_timeout_and_retry(
+    &self,
+    descriptor: &ControlDescriptor,
+    method: &str,
+    params: Map<String, Value>,
+    read_timeout: Duration,
+    required_capabilities: &[&str],
+  ) -> Result<Value, String> {
+    let mut current_descriptor = descriptor.clone();
+    let mut retried = false;
+    loop {
+      match self.rpc_call_once(
+        &current_descriptor,
+        method,
+        params.clone(),
+        read_timeout,
+        required_capabilities,
+      ) {
+        Ok(value) => return Ok(value),
+        Err(error)
+          if is_read_only_control_method(method)
+            && !retried
+            && error.retryable_transport =>
+        {
+          retried = true;
+          std::thread::sleep(CONTROL_RETRY_DELAY);
+          current_descriptor = self.read_control_descriptor().map_err(|refresh_error| {
+            format!(
+              "{}；重连前刷新 Proxy Gate 控制描述失败：{refresh_error}",
+              error.message
+            )
+          })?;
+        }
+        Err(error) => return Err(error.message),
+      }
+    }
+  }
+
+  fn rpc_call_once(
+    &self,
+    descriptor: &ControlDescriptor,
+    method: &str,
+    params: Map<String, Value>,
+    read_timeout: Duration,
+    required_capabilities: &[&str],
+  ) -> Result<Value, ControlCallError> {
+    descriptor
+      .validate()
+      .map_err(ControlCallError::protocol)?;
     if !matches!(
       method,
       "system.snapshot"
@@ -2200,7 +2307,9 @@ impl ProxyGateAdapter {
         | "assignment.unassign"
         | "system.shutdown"
     ) {
-      return Err(format!("PGCP/1 客户端不接受未知方法：{method}"));
+      return Err(ControlCallError::protocol(format!(
+        "PGCP/1 客户端不接受未知方法：{method}"
+      )));
     }
     let mut stream = connect_control(descriptor)?;
     write_json_line(
@@ -2223,14 +2332,16 @@ impl ProxyGateAdapter {
       .and_then(Value::as_str)
       .unwrap_or_default();
     if protocol != "PGCP/1" || instance_id != descriptor.instance_id {
-      return Err("Proxy Gate 控制面 hello 身份不匹配".to_string());
+      return Err(ControlCallError::protocol(
+        "Proxy Gate 控制面 hello 身份不匹配",
+      ));
     }
     let capabilities = control_hello_capabilities(&hello);
     if let Some(required) = required_capabilities
       .iter()
       .find(|required| !capabilities.contains(**required))
     {
-      return Err(if *required == ASSIGNMENT_PRECONDITION_V1 {
+      return Err(ControlCallError::protocol(if *required == ASSIGNMENT_PRECONDITION_V1 {
         "PROXY_GATE_PRECONDITION_UNSUPPORTED: 当前 Gate 不支持带旧绑定校验的原子重绑，请升级 Gate"
           .to_string()
       } else if *required == ASSIGNMENT_UNASSIGN_PRECONDITION_V1 {
@@ -2240,18 +2351,15 @@ impl ProxyGateAdapter {
         format!(
           "PROXY_GATE_UNIQUE_ASSIGNMENT_UNSUPPORTED: 当前 Gate 不支持代理出口硬去重（缺少 {required}），请升级 Gate"
         )
-      });
+      }));
     }
 
-    let read_timeout = if timeout > CONTROL_READ_TIMEOUT {
-      timeout
-    } else {
-      CONTROL_READ_TIMEOUT
-    };
     reader
       .get_mut()
       .set_read_timeout(Some(read_timeout))
-      .map_err(|_| "无法设置 Proxy Gate 控制面读取超时".to_string())?;
+      .map_err(|error| {
+        ControlCallError::protocol(format!("无法设置 Proxy Gate 控制面读取超时：{error}"))
+      })?;
     write_json_line(
       reader.get_mut(),
       &json!({
@@ -3296,19 +3404,26 @@ fn same_path(left: &str, right: &str) -> bool {
   path_key(&left) == path_key(&right)
 }
 
-fn connect_control(descriptor: &ControlDescriptor) -> Result<TcpStream, String> {
+fn connect_control(descriptor: &ControlDescriptor) -> Result<TcpStream, ControlCallError> {
   let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), descriptor.port);
-  let stream = TcpStream::connect_timeout(&address, CONTROL_CONNECT_TIMEOUT)
-    .map_err(|_| "无法连接 Proxy Gate PGCP/1 控制面".to_string())?;
+  let stream = TcpStream::connect_timeout(&address, CONTROL_CONNECT_TIMEOUT).map_err(|error| {
+    ControlCallError::transport(format!("无法连接 Proxy Gate PGCP/1 控制面：{error}"))
+  })?;
   stream
     .set_read_timeout(Some(CONTROL_READ_TIMEOUT))
-    .map_err(|_| "无法设置 Proxy Gate 控制面读取超时".to_string())?;
+    .map_err(|error| {
+      ControlCallError::protocol(format!("无法设置 Proxy Gate 控制面读取超时：{error}"))
+    })?;
   stream
     .set_write_timeout(Some(CONTROL_READ_TIMEOUT))
-    .map_err(|_| "无法设置 Proxy Gate 控制面写入超时".to_string())?;
+    .map_err(|error| {
+      ControlCallError::protocol(format!("无法设置 Proxy Gate 控制面写入超时：{error}"))
+    })?;
   stream
     .set_nodelay(true)
-    .map_err(|_| "无法设置 Proxy Gate 控制面 TCP_NODELAY".to_string())?;
+    .map_err(|error| {
+      ControlCallError::protocol(format!("无法设置 Proxy Gate 控制面 TCP_NODELAY：{error}"))
+    })?;
   Ok(stream)
 }
 
@@ -3320,27 +3435,36 @@ fn hello_params(descriptor: &ControlDescriptor) -> Value {
   })
 }
 
-fn write_json_line(stream: &mut TcpStream, value: &Value) -> Result<(), String> {
-  let mut bytes = serde_json::to_vec(value).map_err(|_| "无法序列化 PGCP/1 请求".to_string())?;
+fn write_json_line(stream: &mut TcpStream, value: &Value) -> Result<(), ControlCallError> {
+  let mut bytes = serde_json::to_vec(value)
+    .map_err(|error| ControlCallError::protocol(format!("无法序列化 PGCP/1 请求：{error}")))?;
   bytes.push(b'\n');
   stream
     .write_all(&bytes)
     .and_then(|_| stream.flush())
-    .map_err(|_| "写入 Proxy Gate PGCP/1 请求失败".to_string())
+    .map_err(|error| ControlCallError::transport(format!("写入 Proxy Gate PGCP/1 请求失败：{error}")))
 }
 
-fn read_response(reader: &mut BufReader<TcpStream>, expected_id: u64) -> Result<Value, String> {
+fn read_response(
+  reader: &mut BufReader<TcpStream>,
+  expected_id: u64,
+) -> Result<Value, ControlCallError> {
   let line = read_limited_line(reader)?;
-  let response: Value =
-    serde_json::from_slice(&line).map_err(|_| "Proxy Gate 返回了无效的 PGCP/1 JSON".to_string())?;
+  let response: Value = serde_json::from_slice(&line).map_err(|error| {
+    ControlCallError::protocol(format!("Proxy Gate 返回了无效的 PGCP/1 JSON：{error}"))
+  })?;
   let object = response
     .as_object()
-    .ok_or_else(|| "Proxy Gate PGCP/1 响应不是对象".to_string())?;
+    .ok_or_else(|| ControlCallError::protocol("Proxy Gate PGCP/1 响应不是对象"))?;
   if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-    return Err("Proxy Gate PGCP/1 响应缺少 jsonrpc=2.0".to_string());
+    return Err(ControlCallError::protocol(
+      "Proxy Gate PGCP/1 响应缺少 jsonrpc=2.0",
+    ));
   }
   if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
-    return Err("Proxy Gate PGCP/1 响应 ID 不匹配".to_string());
+    return Err(ControlCallError::protocol(
+      "Proxy Gate PGCP/1 响应 ID 不匹配",
+    ));
   }
   if let Some(error) = object.get("error") {
     let message = error
@@ -3353,22 +3477,29 @@ fn read_response(reader: &mut BufReader<TcpStream>, expected_id: u64) -> Result<
       .and_then(|data| data.get("code"))
       .and_then(Value::as_str)
       .unwrap_or("PG-PROTO-001");
-    return Err(format!("Proxy Gate 控制请求失败 [{code}]：{message}"));
+    return Err(ControlCallError::protocol(format!(
+      "Proxy Gate 控制请求失败 [{code}]：{message}"
+    )));
   }
   object
     .get("result")
     .cloned()
-    .ok_or_else(|| "Proxy Gate PGCP/1 响应缺少 result".to_string())
+    .ok_or_else(|| ControlCallError::protocol("Proxy Gate PGCP/1 响应缺少 result"))
 }
 
-fn read_limited_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, String> {
+fn read_limited_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, ControlCallError> {
   let mut frame = Vec::new();
   loop {
-    let available = reader
-      .fill_buf()
-      .map_err(|_| "读取 Proxy Gate PGCP/1 响应失败".to_string())?;
+    let available = reader.fill_buf().map_err(|error| {
+      ControlCallError::transport(format!(
+        "读取 Proxy Gate PGCP/1 响应失败（{:?}）：{error}",
+        error.kind()
+      ))
+    })?;
     if available.is_empty() {
-      return Err("Proxy Gate 在响应完成前关闭了控制连接".to_string());
+      return Err(ControlCallError::transport(
+        "Proxy Gate 在响应完成前关闭了控制连接",
+      ));
     }
     let take = available
       .iter()
@@ -3376,7 +3507,9 @@ fn read_limited_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, Strin
       .map(|position| position + 1)
       .unwrap_or(available.len());
     if frame.len() + take > MAX_CONTROL_RESPONSE_BYTES {
-      return Err("Proxy Gate PGCP/1 响应超过 4 MiB 上限".to_string());
+      return Err(ControlCallError::protocol(
+        "Proxy Gate PGCP/1 响应超过 4 MiB 上限",
+      ));
     }
     let has_newline = available.get(take.saturating_sub(1)) == Some(&b'\n');
     frame.extend_from_slice(&available[..take]);
@@ -4015,15 +4148,20 @@ fn configure_hidden_process(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-  use std::time::{SystemTime, UNIX_EPOCH};
+  use std::io::Write;
+  use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+  use serde_json::{Map, Value};
 
   use super::{
     analyze_gate_accounts, compute_file_fingerprint, compute_proxy_pool_diff, gate_account_id,
     gate_endpoint, gate_endpoint_port, health_rank, is_lower_hex, is_supported_gate_version,
-    port_from_endpoint, proxy_pool_affected_account_ids, proxy_type, save_json_file, sort_entries,
-    split_account_id, GateConfig, GateConfigAssignment, ProxyGateAccountRef, ProxyGateAdapter,
-    ProxyGateAssignment, ProxyGateEntry, ProxyGateSetupTransaction, ProxyPoolRevisionEntry,
-    SETUP_TRANSACTION_DIR, SETUP_TRANSACTION_FILE, SETUP_TRANSACTION_SCHEMA_VERSION,
+    port_from_endpoint, proxy_pool_affected_account_ids, proxy_type, read_limited_line,
+    save_json_file, sort_entries, split_account_id, write_json_line, ControlDescriptor, GateConfig,
+    GateConfigAssignment, ProxyGateAccountRef, ProxyGateAdapter, ProxyGateAssignment,
+    ProxyGateEntry, ProxyGateSetupTransaction, ProxyPoolRevisionEntry, CONTROL_PROTOCOL_VERSION,
+    CONTROL_SCHEMA_VERSION, SETUP_TRANSACTION_DIR, SETUP_TRANSACTION_FILE,
+    SETUP_TRANSACTION_SCHEMA_VERSION,
   };
 
   #[test]
@@ -4047,6 +4185,263 @@ mod tests {
     assert!(is_lower_hex(&"a".repeat(64), 64));
     assert!(!is_lower_hex(&"A".repeat(64), 64));
     assert!(!is_lower_hex(&"a".repeat(63), 64));
+  }
+
+  fn test_control_descriptor(port: u16) -> ControlDescriptor {
+    ControlDescriptor {
+      schema_version: CONTROL_SCHEMA_VERSION,
+      protocol_version: CONTROL_PROTOCOL_VERSION,
+      transport: "tcp-jsonl".to_string(),
+      host: "127.0.0.1".to_string(),
+      port,
+      token: "a".repeat(64),
+      instance_id: "b".repeat(32),
+      pid: 1,
+      started_at_ms: 1,
+    }
+  }
+
+  fn install_test_control_descriptor(
+    adapter: &ProxyGateAdapter,
+    descriptor: &ControlDescriptor,
+  ) {
+    let value = serde_json::json!({
+      "schemaVersion": descriptor.schema_version,
+      "protocolVersion": descriptor.protocol_version,
+      "transport": descriptor.transport,
+      "host": descriptor.host,
+      "port": descriptor.port,
+      "token": descriptor.token,
+      "instanceId": descriptor.instance_id,
+      "pid": descriptor.pid,
+      "startedAtMs": descriptor.started_at_ms,
+    });
+    std::fs::write(
+      adapter.control_descriptor_path(),
+      serde_json::to_vec(&value).unwrap(),
+    )
+    .unwrap();
+  }
+
+  fn read_test_request(reader: &mut std::io::BufReader<std::net::TcpStream>) -> Value {
+    let line = read_limited_line(reader).unwrap();
+    serde_json::from_slice(&line).unwrap()
+  }
+
+  fn request_id(request: &Value) -> u64 {
+    request.get("id").and_then(Value::as_u64).unwrap()
+  }
+
+  fn write_test_result(stream: &mut std::net::TcpStream, id: u64, result: Value) {
+    write_json_line(
+      stream,
+      &serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+      }),
+    )
+    .unwrap();
+  }
+
+  fn write_test_hello(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    stream: &mut std::net::TcpStream,
+    descriptor: &ControlDescriptor,
+  ) {
+    let request = read_test_request(reader);
+    write_test_result(
+      stream,
+      request_id(&request),
+      serde_json::json!({
+        "protocol": "PGCP/1",
+        "instanceId": descriptor.instance_id,
+        "capabilities": [],
+      }),
+    );
+  }
+
+  #[test]
+  fn read_only_rpc_retries_once_after_business_read_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let descriptor = test_control_descriptor(listener.local_addr().unwrap().port());
+    let root = std::env::temp_dir().join(format!(
+      "maam-proxy-gate-timeout-retry-{}-{}",
+      std::process::id(),
+      SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let adapter = ProxyGateAdapter::new(root.clone());
+    install_test_control_descriptor(&adapter, &descriptor);
+
+    let server_descriptor = descriptor.clone();
+    let server = std::thread::spawn(move || {
+      let (first, _) = listener.accept().unwrap();
+      let first_descriptor = server_descriptor.clone();
+      let first_handler = std::thread::spawn(move || {
+        let mut stream = first;
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        write_test_hello(&mut reader, &mut stream, &first_descriptor);
+        let request = read_test_request(&mut reader);
+        assert_eq!(
+          request.get("method").and_then(Value::as_str),
+          Some("status.get")
+        );
+        std::thread::sleep(Duration::from_millis(250));
+      });
+
+      let (second, _) = listener.accept().unwrap();
+      let mut stream = second;
+      let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+      write_test_hello(&mut reader, &mut stream, &server_descriptor);
+      let request = read_test_request(&mut reader);
+      assert_eq!(
+        request.get("method").and_then(Value::as_str),
+        Some("status.get")
+      );
+      write_test_result(
+        &mut stream,
+        request_id(&request),
+        serde_json::json!({"attempt": 2}),
+      );
+      first_handler.join().unwrap();
+    });
+
+    let value = adapter
+      .rpc_call_with_timeout_and_retry(
+        &descriptor,
+        "status.get",
+        Map::new(),
+        Duration::from_millis(100),
+        &[],
+      )
+      .unwrap();
+    assert_eq!(value, serde_json::json!({"attempt": 2}));
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn read_only_rpc_does_not_retry_remote_protocol_errors() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let descriptor = test_control_descriptor(listener.local_addr().unwrap().port());
+    let root = std::env::temp_dir().join(format!(
+      "maam-proxy-gate-protocol-error-{}-{}",
+      std::process::id(),
+      SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let adapter = ProxyGateAdapter::new(root.clone());
+    install_test_control_descriptor(&adapter, &descriptor);
+
+    let server_descriptor = descriptor.clone();
+    let server = std::thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut stream = stream;
+      let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+      write_test_hello(&mut reader, &mut stream, &server_descriptor);
+      let request = read_test_request(&mut reader);
+      write_json_line(
+        &mut stream,
+        &serde_json::json!({
+          "jsonrpc": "2.0",
+          "id": request_id(&request),
+          "error": {
+            "message": "authentication rejected",
+            "data": {"code": "PG-AUTH-001"}
+          }
+        }),
+      )
+      .unwrap();
+    });
+
+    let error = adapter
+      .rpc_call_with_timeout_and_retry(
+        &descriptor,
+        "status.get",
+        Map::new(),
+        Duration::from_secs(1),
+        &[],
+      )
+      .unwrap_err();
+    assert!(error.contains("PG-AUTH-001"));
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn write_rpc_is_not_retried_after_connection_close() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let descriptor = test_control_descriptor(listener.local_addr().unwrap().port());
+    let root = std::env::temp_dir().join(format!(
+      "maam-proxy-gate-write-no-retry-{}-{}",
+      std::process::id(),
+      SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let adapter = ProxyGateAdapter::new(root.clone());
+    install_test_control_descriptor(&adapter, &descriptor);
+
+    let server_descriptor = descriptor.clone();
+    let server = std::thread::spawn(move || {
+      let (stream, _) = listener.accept().unwrap();
+      let mut stream = stream;
+      let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+      write_test_hello(&mut reader, &mut stream, &server_descriptor);
+      let request = read_test_request(&mut reader);
+      assert_eq!(
+        request.get("method").and_then(Value::as_str),
+        Some("assignment.assign")
+      );
+    });
+
+    let error = adapter
+      .rpc_call_with_timeout_and_retry(
+        &descriptor,
+        "assignment.assign",
+        Map::new(),
+        Duration::from_secs(1),
+        &[],
+      )
+      .unwrap_err();
+    assert!(error.contains("关闭了控制连接"));
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn control_reader_accepts_responses_larger_than_bufreader_capacity() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let payload = "x".repeat(32 * 1024);
+    let server_payload = payload.clone();
+    let server = std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      stream.write_all(b"\"").unwrap();
+      stream.write_all(server_payload.as_bytes()).unwrap();
+      stream.write_all(b"\"\n").unwrap();
+      stream.flush().unwrap();
+    });
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+      .set_read_timeout(Some(Duration::from_secs(1)))
+      .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    let line = read_limited_line(&mut reader).unwrap();
+
+    assert_eq!(line.len(), payload.len() + 2);
+    assert_eq!(line.first(), Some(&b'"'));
+    assert_eq!(line.last(), Some(&b'"'));
+    server.join().unwrap();
   }
 
   #[test]
