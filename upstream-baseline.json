@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "capturedAt": "2026-12-05T13:54:27+08:00",
+  "capturedAt": "2026-12-10T15:59:03+08:00",
   "upstream": {
     "repository": "ldjx7/multi-agent-account-manager",
     "url": "https://github.com/ldjx7/multi-agent-account-manager.git",
-    "tag": "v0.5.0",
-    "commit": "567e7635519c7422551a7db1fca097a3830c3a45"
+    "tag": "v0.6.2",
+    "commit": "98695458e64e3d3cc73b8e2739f8d510c1cd836f"
   },
   "adaptation": {
     "repository": "dngding/multi-agent-account-manager",
     "url": "https://github.com/dngding/multi-agent-account-manager.git",
-    "branch": "integration/proxy-gate-v0.5.0",
-    "commit": "c3c72869f1f586b504db32cd69ea055ed9ecd915",
-    "verificationCommit": "98d5492b9a148442d427ab465aa2874daaa27d64",
+    "branch": "integration/proxy-gate-v0.6.2",
+    "commit": "a8518a57cb70ad392b44c2a6e7cc5895b123b241",
+    "verificationCommit": "pending-ci",
     "platformPolicy": {
       "windows": "fork-adapted",
       "android": "upstream-only"
     }
   },
   "versions": {
-    "application": "0.5.0",
+    "application": "0.6.2",
     "proxyGate": "0.2.0",
     "protocol": "PGCP/1"
   },
