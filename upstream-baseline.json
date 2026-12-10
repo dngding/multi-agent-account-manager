@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-05T13:54:27+08:00",
+  "upstream": {
+    "repository": "ldjx7/multi-agent-account-manager",
+    "url": "https://github.com/ldjx7/multi-agent-account-manager.git",
+    "tag": "v0.5.0",
+    "commit": "567e7635519c7422551a7db1fca097a3830c3a45"
+  },
+  "adaptation": {
+    "repository": "dngding/multi-agent-account-manager",
+    "url": "https://github.com/dngding/multi-agent-account-manager.git",
+    "branch": "integration/proxy-gate-v0.5.0",
+    "commit": "c3c72869f1f586b504db32cd69ea055ed9ecd915",
+    "verificationCommit": "98d5492b9a148442d427ab465aa2874daaa27d64",
+    "platformPolicy": {
+      "windows": "fork-adapted",
+      "android": "upstream-only"
+    }
+  },
+  "versions": {
+    "application": "0.5.0",
+    "proxyGate": "0.2.0",
+    "protocol": "PGCP/1"
+  },
+  "highConflictFiles": [
+    ".github/workflows/windows-ci.yml",
+    "package.json",
+    "src/main.ts",
+    "src/types.ts",
+    "src/i18n.ts",
+    "src/locales/en.ts",
+    "src-tauri/Cargo.toml",
+    "src-tauri/build.rs",
+    "src-tauri/capabilities/manager.json",
+    "src-tauri/src/lib.rs",
+    "src-tauri/src/protocol_client.rs",
+    "src-tauri/src/protocol_cue.rs",
+    "src-tauri/src/protocol_dot.rs",
+    "src-tauri/src/providers.rs",
+    "src-tauri/src/proxy_bridge.rs",
+    "src-tauri/src/proxy_gate_adapter.rs",
+    "src-tauri/src/proxy_gate_migration.rs",
+    "src-tauri/src/safe_updater.rs",
+    "src-tauri/src/session_manager.rs",
+    "src-tauri/src/singbox_sidecar.rs",
+    "src-tauri/src/update_helper.rs",
+    "src-tauri/src/updater.rs"
+  ]
+}

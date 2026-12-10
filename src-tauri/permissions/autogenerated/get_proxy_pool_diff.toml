@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-proxy-pool-diff"
+description = "Enables the get_proxy_pool_diff command without any pre-configured scope."
+commands.allow = ["get_proxy_pool_diff"]
+
+[[permission]]
+identifier = "deny-get-proxy-pool-diff"
+description = "Denies the get_proxy_pool_diff command without any pre-configured scope."
+commands.deny = ["get_proxy_pool_diff"]

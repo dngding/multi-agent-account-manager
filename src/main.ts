@@ -17,6 +17,13 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
+import {
+  PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY,
+  PROXY_POOL_WATCH_INTERVAL_MS,
+  buildProxyPoolWatchNotice,
+  proxyPoolWatchIsDue,
+  type ProxyPoolWatchNotice,
+} from "./proxy-pool-watch";
 import "./styles.css";
 import type {
   AccountKey,
@@ -60,6 +67,16 @@ import type {
   ProviderId,
   ProviderInfo,
   ProxyPool,
+  ProxyGateAssignment,
+  ProxyGateDiagnostics,
+  ProxyGateEntry,
+  ProxyGateExecutableCandidate,
+  ProxyGateOrphanCleanupResult,
+  ProxyGateMigrationReport,
+  ProxyGateProbeSnapshot,
+  ProxyGateSetupSnapshot,
+  ProxyGateSnapshot,
+  ProxyPoolRevisionDiff,
   ProxyTestResult,
   QuotaDetail,
   ScanQrResult,
@@ -68,6 +85,7 @@ import type {
   SubscriptionNode,
   SyncImportSummary,
   ThemeMode,
+  UpdateBackupInfo,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "./types";
@@ -86,6 +104,21 @@ type AccountDraft = {
   proxyTesting?: boolean;
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
+  gateExpanded?: boolean;
+  gateSnapshot?: ProxyGateSnapshot | null;
+  gateProbe?: ProxyGateProbeSnapshot | null;
+  gateSelectedEntryId?: string;
+  gateSearch?: string;
+  gateLoading?: boolean;
+  gateError?: string | null;
+  gateDiagnosing?: boolean;
+  gateDiagnostics?: ProxyGateDiagnostics | null;
+  gateDiagnosticsError?: string | null;
+  gateOrphanCleaning?: string | null;
+  gatePoolDiff?: ProxyPoolRevisionDiff | null;
+  gatePoolDiffError?: string | null;
+  gateSuccess?: string | null;
+  gatePoolConfirming?: boolean;
   confirmClear?: boolean;
   lightweightChat?: boolean;
 };
@@ -100,6 +133,208 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "上海", value: "Asia/Shanghai" },
   { label: "UTC", value: "UTC" },
 ];
+
+const PROXY_GATE_ENDPOINT_PATTERN =
+  /^http:\/\/(?:127\.0\.0\.1|\[::1\]):191\d{2}\/?$/i;
+
+function isProxyGateEndpoint(raw: string | null | undefined): boolean {
+  return Boolean(raw && PROXY_GATE_ENDPOINT_PATTERN.test(raw.trim()));
+}
+
+function proxyGateAssignmentFor(
+  assignments: ProxyGateAssignment[],
+  providerId: ProviderId,
+  uuid: string
+): ProxyGateAssignment | undefined {
+  return assignments.find(
+    (item) => item.providerId === providerId && item.uuid === uuid
+  );
+}
+
+function proxyGateHealthRank(health: string | null | undefined): number {
+  if (health === "available") return 0;
+  if (health === "handshake_only") return 1;
+  if (health === "unavailable") return 2;
+  return 3;
+}
+
+function proxyGateHealthText(
+  health: string | null | undefined,
+  latencyMs: number | null | undefined
+): string {
+  const label =
+    health === "available"
+      ? "可用"
+      : health === "handshake_only"
+        ? "仅握手"
+        : health === "unavailable"
+          ? "不可用"
+          : "未检测";
+  return latencyMs == null ? label : `${label} · ${latencyMs}ms`;
+}
+
+type ProxyGatePickerEntry = {
+  entryId: string;
+  displayName: string;
+  type: string;
+  fingerprint: string;
+  chainDepth?: number | null;
+  health?: string | null;
+  latencyMs?: number | null;
+  message?: string | null;
+  duplicateCount: number;
+  occupiedCount: number;
+  occupiedByOtherAccounts: boolean;
+};
+
+function proxyGateEntryOccupiedCount(
+  entry: Pick<ProxyGateEntry, "entryId" | "fingerprint">,
+  assignments: ProxyGateAssignment[],
+  excludedAccountId?: string | null
+): number {
+  const excluded = excludedAccountId?.toLocaleLowerCase();
+  return assignments.filter(
+    (assignment) =>
+      assignment.accountId.toLocaleLowerCase() !== excluded &&
+      (assignment.entryId === entry.entryId ||
+        assignment.fingerprint === entry.fingerprint)
+  ).length;
+}
+
+function proxyGatePickerEntries(draft: AccountModal): ProxyGatePickerEntry[] {
+  const entries = draft.gateProbe?.entries?.length
+    ? draft.gateProbe.entries
+    : (draft.gateSnapshot?.entries ?? []);
+  const assignments = draft.gateSnapshot?.assignments ?? [];
+  const currentAccountId =
+    draft.kind === "rename"
+      ? proxyGateProviderAccountId(
+          draft.account.providerId,
+          draft.account.uuid
+        ).toLocaleLowerCase()
+      : null;
+  const query = (draft.gateSearch ?? "").trim().toLocaleLowerCase();
+  return [...entries]
+    .filter((entry) => {
+      if (!query) return true;
+      return `${entry.displayName} ${entry.entryId} ${entry.type}`
+        .toLocaleLowerCase()
+        .includes(query);
+    })
+    .map((entry) => {
+      const occupiedCount = proxyGateEntryOccupiedCount(
+        entry,
+        assignments,
+        currentAccountId
+      );
+      return {
+        ...entry,
+        duplicateCount: Math.max(1, entry.duplicateCount ?? 1),
+        occupiedCount,
+        occupiedByOtherAccounts: occupiedCount > 0,
+      };
+    })
+    .sort((left, right) => {
+      const selectable =
+        Number(!proxyGateEntryIsSelectable(draft, undefined, left)) -
+        Number(!proxyGateEntryIsSelectable(draft, undefined, right));
+      if (selectable !== 0) return selectable;
+      const rank =
+        proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
+      if (rank !== 0) return rank;
+      const occupancy =
+        Number(left.occupiedByOtherAccounts) -
+        Number(right.occupiedByOtherAccounts);
+      if (occupancy !== 0) return occupancy;
+      const duplicates = left.duplicateCount - right.duplicateCount;
+      if (duplicates !== 0) return duplicates;
+      const latency =
+        (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+        (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+      if (latency !== 0) return latency;
+      return left.entryId.localeCompare(right.entryId);
+    });
+}
+
+function proxyGateProviderAccountId(providerId: ProviderId, uuid: string): string {
+  return `${providerId}:${uuid}`;
+}
+
+function proxyGateAccountNeedsRebind(
+  draft: AccountModal,
+  assignment: ProxyGateAssignment | undefined
+): boolean {
+  if (!assignment) return false;
+  if (!assignment.bindingValid) return true;
+  if (draft.kind !== "rename") return false;
+  return Boolean(
+    draft.gatePoolDiff?.affectedAccountIds.includes(
+      proxyGateProviderAccountId(draft.account.providerId, draft.account.uuid)
+    )
+  );
+}
+
+function proxyGateAccountNeedsExplicitGateChoice(
+  draft: AccountModal,
+  assignment: ProxyGateAssignment | undefined
+): boolean {
+  return Boolean(
+    draft.kind === "rename" &&
+      isProxyGateEndpoint(draft.account.proxyUrl) &&
+      (!assignment || proxyGateAccountNeedsRebind(draft, assignment))
+  );
+}
+
+function proxyGateEntryIsSelectable(
+  draft: AccountModal,
+  assignment: ProxyGateAssignment | undefined,
+  entry: ProxyGatePickerEntry
+): boolean {
+  if (!entry.occupiedByOtherAccounts) return true;
+  return Boolean(
+    draft.kind === "rename" &&
+      assignment &&
+      !proxyGateAccountNeedsRebind(draft, assignment) &&
+      assignment.entryId === entry.entryId
+  );
+}
+
+function proxyGateResolveSelectedEntryId(
+  draft: AccountModal,
+  entries: ProxyGatePickerEntry[],
+  assignment: ProxyGateAssignment | undefined,
+  needsExplicitChoice: boolean
+): string {
+  const selected = entries.find(
+    (entry) => entry.entryId === draft.gateSelectedEntryId
+  );
+  if (selected && proxyGateEntryIsSelectable(draft, assignment, selected)) {
+    return selected.entryId;
+  }
+  if (!needsExplicitChoice && assignment) {
+    const current = entries.find((entry) => entry.entryId === assignment.entryId);
+    if (current && proxyGateEntryIsSelectable(draft, assignment, current)) {
+      return current.entryId;
+    }
+  }
+  if (needsExplicitChoice) return "";
+  return (
+    entries.find((entry) =>
+      proxyGateEntryIsSelectable(draft, assignment, entry)
+    )?.entryId ?? ""
+  );
+}
+
+function proxyGateEntryConflictText(entry: ProxyGatePickerEntry): string {
+  const labels: string[] = [];
+  if (entry.occupiedByOtherAccounts) {
+    labels.push(`已被 ${entry.occupiedCount} 个账号占用`);
+  }
+  if (entry.duplicateCount > 1) {
+    labels.push(`同链 ${entry.duplicateCount} 项`);
+  }
+  return labels.length ? ` · ${labels.join(" · ")}` : "";
+}
 
 type ProxyPoolNodeTestResult = {
   nodeId?: string;
@@ -326,6 +561,32 @@ type ModalMode =
       imWechatQrPolling?: boolean;
       error?: string;
       saving?: boolean;
+    }
+  | {
+      kind: "proxy-gate-setup";
+      setup: ProxyGateSetupSnapshot | null;
+      selectedGatePath: string | null;
+      selectedPoolPath: string | null;
+      manualPoolPath: string;
+      poolSelectionMode: "candidate" | "manual";
+      probe: ProxyGateProbeSnapshot | null;
+      busy: null | "refresh" | "apply" | "start" | "probe";
+      generation: number;
+      error?: string | null;
+      notice?: string | null;
+      returnToSettings?: SettingsModal | null;
+    }
+  | {
+      kind: "proxy-gate-batch";
+      setup: ProxyGateSetupSnapshot | null;
+      gateSnapshot: ProxyGateSnapshot | null;
+      report: ProxyGateMigrationReport | null;
+      sourcePath: string;
+      entryId: string;
+      loading: boolean;
+      busy: null | "plan" | "execute" | "resume";
+      error?: string | null;
+      returnToSettings?: SettingsModal | null;
     }
   | {
       kind: "sync";
@@ -855,6 +1116,556 @@ function renderMessageMediaHtml(
     .join("");
   return `<div class="group-msg-media">${cards}</div>`;
 }
+
+type AccountModal =
+  | Extract<ModalMode, { kind: "add" }>
+  | Extract<ModalMode, { kind: "rename" }>;
+
+function renderProxyGateDiagnostics(
+  diagnostics: ProxyGateDiagnostics | null | undefined,
+  poolDiff: ProxyPoolRevisionDiff | null | undefined,
+  error: string | null | undefined,
+  poolDiffError: string | null | undefined,
+  loading: boolean,
+  confirming = false,
+  orphanCleaning: string | null = null
+): string {
+  if (!loading && !diagnostics && !error && !poolDiff && !poolDiffError) return "";
+  const poolDiffMarkup = renderProxyPoolDiff(poolDiff, poolDiffError, confirming);
+  if (error) {
+    return `<div id="proxy-gate-diagnostics" class="proxy-gate-diagnostics error" role="alert">
+      <div class="proxy-gate-diagnostics-title">诊断失败</div>
+      <div class="proxy-gate-diagnostics-detail">${escapeHtml(error)}</div>
+      ${poolDiffMarkup}
+    </div>`;
+  }
+  if (!diagnostics) {
+    return `<div id="proxy-gate-diagnostics" class="proxy-gate-diagnostics" aria-live="polite" aria-busy="true">
+      <div class="proxy-gate-diagnostics-title">正在检查本地 Gate、代理池和账号绑定...</div>
+      ${poolDiffMarkup}
+    </div>`;
+  }
+  const errorCount = diagnostics.items.filter((item) => item.severity === "error").length;
+  const warningCount = diagnostics.items.filter((item) => item.severity === "warning").length;
+  const headline =
+    errorCount > 0
+      ? `发现 ${errorCount} 个错误${warningCount ? `、${warningCount} 个警告` : ""}`
+      : warningCount > 0
+        ? `发现 ${warningCount} 个警告`
+        : "检查通过";
+  const stateClass = errorCount > 0 ? "error" : warningCount > 0 ? "warning" : "ok";
+  const checkedAt = new Date(diagnostics.checkedAtMs).toLocaleString("zh-CN", {
+    hour12: false
+  });
+  const canCleanOrphans = Boolean(
+    diagnostics.running &&
+      diagnostics.controlAvailable &&
+      diagnostics.controlInstanceId
+  );
+  const orphanRows = diagnostics.orphanAssignments
+    .map(
+      (assignment) => `<div class="proxy-gate-orphan-row">
+        <div class="proxy-gate-orphan-detail">
+          <code>${escapeHtml(assignment.accountId)}</code>
+          <span>${escapeHtml(assignment.displayName || assignment.entryId)} · ${escapeHtml(assignment.endpoint)}</span>
+        </div>
+        <button class="btn danger-outline mini-test-btn" type="button"
+          data-proxy-gate-orphan-cleanup
+          data-account-id="${escapeHtml(assignment.accountId)}"
+          data-entry-id="${escapeHtml(assignment.entryId)}"
+          data-fingerprint="${escapeHtml(assignment.fingerprint)}"
+          data-port="${assignment.port}"
+          data-endpoint="${escapeHtml(assignment.endpoint)}"
+          ${!canCleanOrphans || orphanCleaning ? "disabled" : ""}>
+          ${orphanCleaning === assignment.accountId ? t("清理中...") : t("清理孤立绑定")}
+        </button>
+      </div>`
+    )
+    .join("");
+  const orphanMarkup = diagnostics.orphanAssignments.length
+    ? `<div class="proxy-gate-orphans">
+        <div class="proxy-gate-diagnostics-title">${t("孤立绑定")} · ${diagnostics.orphanAssignments.length}</div>
+        <div class="proxy-gate-diagnostics-hint">${canCleanOrphans ? t("该 accountId 已不在账号库，可由 Gate 原子解除。") : t("启动 Gate 并重新诊断后才能清理。")}</div>
+        <div class="proxy-gate-orphan-list">${orphanRows}</div>
+      </div>`
+    : "";
+  const items = diagnostics.items.length
+    ? diagnostics.items
+        .map(
+          (item) => `<div class="proxy-gate-diagnostics-item ${escapeHtml(item.severity)}">
+            <div class="proxy-gate-diagnostics-item-head">
+              <span>${escapeHtml(item.title)}</span>
+              <code>${escapeHtml(item.code)}</code>
+            </div>
+            ${item.detail ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(item.detail)}</div>` : ""}
+            ${item.repairHint ? `<div class="proxy-gate-diagnostics-hint">${escapeHtml(item.repairHint)}</div>` : ""}
+          </div>`
+        )
+        .join("")
+    : `<div class="proxy-gate-diagnostics-item ok"><div class="proxy-gate-diagnostics-item-head"><span>Gate、代理池和账号绑定未发现异常</span></div></div>`;
+  return `<div id="proxy-gate-diagnostics" class="proxy-gate-diagnostics ${stateClass}" aria-live="polite">
+    <div class="proxy-gate-diagnostics-summary">
+      <div class="proxy-gate-diagnostics-title">${escapeHtml(headline)}</div>
+      <div class="proxy-gate-diagnostics-meta">检查时间 ${escapeHtml(checkedAt)} · 只读检查，不修改配置</div>
+    </div>
+    <div class="proxy-gate-diagnostics-metrics">
+      <span>Gate ${diagnostics.running ? "运行中" : "未运行"}</span>
+      <span>控制面 ${diagnostics.controlAvailable ? "可用" : "不可用"}</span>
+      <span>入口 ${diagnostics.entryCount}${diagnostics.availableEntryCount ? ` · 可用 ${diagnostics.availableEntryCount}` : ""}</span>
+      <span>绑定 ${diagnostics.assignmentCount}</span>
+      ${diagnostics.orphanAssignmentCount ? `<span class="warning">孤立 ${diagnostics.orphanAssignmentCount}</span>` : ""}
+    </div>
+    ${diagnostics.poolPath ? `<div class="proxy-gate-diagnostics-path" title="${escapeHtml(diagnostics.poolPath)}">代理池：${escapeHtml(diagnostics.poolPath)}${diagnostics.poolRevision ? ` · ${escapeHtml(diagnostics.poolRevision)}` : ""}</div>` : ""}
+    <div class="proxy-gate-diagnostics-list">${items}</div>
+    ${orphanMarkup}
+    ${poolDiffMarkup}
+  </div>`;
+}
+
+function proxyPoolChangeKindsText(kinds: string[]): string {
+  const labels: Record<string, string> = {
+    added: "新增",
+    removed: "删除",
+    fingerprint: "目标或静态链变化",
+    endpoint: "本地端点变化",
+    label: "名称变化",
+    type: "协议变化"
+  };
+  return kinds.map((kind) => labels[kind] ?? kind).join("、");
+}
+
+function proxyPoolAccountLabel(accountId: string): string {
+  const separator = accountId.indexOf(":");
+  const providerId = separator < 0 ? "" : accountId.slice(0, separator);
+  const uuid = separator < 0 ? accountId : accountId.slice(separator + 1);
+  const account = snapshot?.accounts.find(
+    (item) => item.providerId === providerId && item.uuid === uuid
+  );
+  const alias = account?.alias?.trim() || uuid.slice(0, 8);
+  return providerId ? `${alias}（${providerId}）` : alias;
+}
+
+function loadProxyPoolWatchDismissedKey(): string {
+  try {
+    return localStorage.getItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveProxyPoolWatchDismissedKey(value: string): void {
+  proxyPoolWatchDismissedKey = value;
+  try {
+    if (value) {
+      localStorage.setItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY, value);
+    } else {
+      localStorage.removeItem(PROXY_POOL_WATCH_DISMISSED_STORAGE_KEY);
+    }
+  } catch {
+    // Keep the in-memory dismissal when storage is unavailable.
+  }
+}
+
+function proxyGateAccountIds(state: ManagerSnapshot | null = snapshot): string[] {
+  return (state?.accounts ?? [])
+    .filter((account) => isProxyGateEndpoint(account.proxyUrl))
+    .map((account) => proxyGateProviderAccountId(account.providerId, account.uuid));
+}
+
+function currentProxyPoolWatchNotice(): ProxyPoolWatchNotice | null {
+  return buildProxyPoolWatchNotice(
+    proxyPoolWatchDiff,
+    proxyPoolWatchError,
+    proxyGateAccountIds()
+  );
+}
+
+function acceptProxyPoolWatchResult(
+  diff: ProxyPoolRevisionDiff | null,
+  error: string | null = null
+): void {
+  proxyPoolWatchRequestSeq += 1;
+  proxyPoolWatchDiff = diff;
+  proxyPoolWatchError = error;
+  proxyPoolWatchLastCheckedAtMs = Date.now();
+  proxyPoolWatchChecking = false;
+}
+
+function renderProxyPoolWatchToast(): string {
+  const notice = currentProxyPoolWatchNotice();
+  if (!notice || notice.key === proxyPoolWatchDismissedKey) return "";
+  const action = notice.actionAccountId
+    ? `<button class="proxy-pool-watch-action" data-proxy-pool-account-id="${escapeHtml(notice.actionAccountId)}" type="button">${escapeHtml(notice.actionLabel)}</button>`
+    : "";
+  return `<div id="proxy-pool-watch-toast" class="proxy-pool-watch-toast ${notice.severity}" role="${notice.severity === "error" ? "alert" : "status"}" aria-live="polite">
+    <div class="proxy-pool-watch-copy">
+      <div class="proxy-pool-watch-title">${escapeHtml(notice.title)}</div>
+      <div class="proxy-pool-watch-message">${escapeHtml(notice.message)}</div>
+      <div class="proxy-pool-watch-actions">
+        ${action}
+        <button id="proxy-pool-watch-refresh" class="proxy-pool-watch-refresh" type="button" ${proxyPoolWatchChecking ? "disabled" : ""}>${proxyPoolWatchChecking ? "复查中…" : "立即复查"}</button>
+      </div>
+    </div>
+    <button id="proxy-pool-watch-dismiss" class="proxy-pool-watch-close" type="button" title="本次不再提醒" aria-label="本次不再提醒">×</button>
+  </div>`;
+}
+
+async function checkProxyPoolWatch(force = false): Promise<void> {
+  if (!snapshot || snapshot.platform !== "windows") return;
+  if (modal.kind !== "none") return;
+  const gateAccountIds = proxyGateAccountIds(snapshot);
+  if (gateAccountIds.length === 0) {
+    proxyPoolWatchRequestSeq += 1;
+    proxyPoolWatchChecking = false;
+    proxyPoolWatchDiff = null;
+    proxyPoolWatchError = null;
+    return;
+  }
+  if (!force && !proxyPoolWatchIsDue(proxyPoolWatchLastCheckedAtMs, Date.now())) {
+    return;
+  }
+  if (proxyPoolWatchInFlight) return proxyPoolWatchInFlight;
+
+  const requestSeq = ++proxyPoolWatchRequestSeq;
+  proxyPoolWatchChecking = true;
+  if (modal.kind === "none") rerenderPreservingScroll();
+  const job = (async () => {
+    let nextDiff: ProxyPoolRevisionDiff | null = proxyPoolWatchDiff;
+    let nextError: string | null = null;
+    try {
+      nextDiff = await invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff");
+    } catch (error) {
+      nextError = String(error);
+    } finally {
+      if (requestSeq === proxyPoolWatchRequestSeq) {
+        proxyPoolWatchDiff = nextDiff;
+        proxyPoolWatchError = nextError;
+        proxyPoolWatchLastCheckedAtMs = Date.now();
+        proxyPoolWatchChecking = false;
+        if (modal.kind === "none") rerenderPreservingScroll();
+      }
+    }
+  })();
+  proxyPoolWatchInFlight = job;
+  try {
+    await job;
+  } finally {
+    if (proxyPoolWatchInFlight === job) {
+      proxyPoolWatchInFlight = null;
+    }
+  }
+}
+
+function renderProxyPoolDiff(
+  diff: ProxyPoolRevisionDiff | null | undefined,
+  error: string | null | undefined,
+  confirming = false
+): string {
+  const errorMarkup = error
+    ? `<div class="proxy-pool-diff unavailable" role="alert">
+      <div class="proxy-gate-diagnostics-item-head"><span>代理池周更摘要读取失败</span><code>POOL_DIFF_ERROR</code></div>
+      <div class="proxy-gate-diagnostics-detail">${escapeHtml(error)}</div>
+    </div>`
+    : "";
+  if (!diff) return errorMarkup;
+  const status =
+    diff.status === "initial"
+      ? "尚未建立确认基线"
+      : diff.status === "unchanged"
+        ? "与已确认基线一致"
+        : diff.status === "source_changed"
+          ? "代理池来源已更换"
+          : diff.status === "changed"
+            ? "检测到周更差异"
+            : "当前代理池暂不可检查";
+  const stateClass =
+    diff.status === "unavailable"
+      ? "unavailable"
+      : diff.status === "initial" || diff.status === "source_changed"
+        ? "warning"
+        : diff.hasChanges || diff.affectedAccountIds.length > 0
+          ? "warning"
+          : "ok";
+  const changes = [
+    ...diff.entriesAdded,
+    ...diff.entriesRemoved,
+    ...diff.entriesChanged
+  ];
+  const rows = changes
+    .slice(0, 10)
+    .map(
+      (entry) => `<div class="proxy-pool-diff-entry">
+        <div class="proxy-pool-diff-entry-head">
+          <span>${escapeHtml(entry.displayName)}</span>
+          <code>${escapeHtml(entry.entryId)}</code>
+        </div>
+        <div class="proxy-gate-diagnostics-detail">${escapeHtml(proxyPoolChangeKindsText(entry.changeKinds))}${
+          entry.oldProxyUrl && entry.newProxyUrl && entry.oldProxyUrl !== entry.newProxyUrl
+            ? ` · ${escapeHtml(entry.oldProxyUrl)} → ${escapeHtml(entry.newProxyUrl)}`
+            : ""
+        }</div>
+      </div>`
+    )
+    .join("");
+  const affected = diff.affectedAccountIds.length
+    ? `<div class="proxy-pool-diff-affected">
+      受影响账号（保持 fail-closed，需逐账号重新选择入口）：${diff.affectedAccountIds
+        .map((accountId) => {
+          const separator = accountId.indexOf(":");
+          const providerId = separator < 0 ? "" : accountId.slice(0, separator);
+          const uuid = separator < 0 ? accountId : accountId.slice(separator + 1);
+          const accountExists = snapshot?.accounts.some(
+            (account) =>
+              account.providerId === providerId && account.uuid === uuid
+          );
+          return accountExists
+            ? `<button class="proxy-pool-account-link" type="button" data-proxy-pool-account-id="${escapeHtml(accountId)}">${escapeHtml(proxyPoolAccountLabel(accountId))}</button>`
+            : `<code>${escapeHtml(proxyPoolAccountLabel(accountId))}</code>`;
+        })
+        .join(" ")}
+    </div>`
+    : "";
+  const canConfirmNow = Boolean(
+    diff.canConfirmRevision &&
+      diff.status !== "unavailable" &&
+      !diff.error &&
+      !diff.cacheError &&
+      diff.sourcePath &&
+      diff.currentRevision
+  );
+  const confirmButton =
+    canConfirmNow && diff.status !== "unchanged"
+      ? `<div class="proxy-pool-diff-actions">
+          <button id="proxy-pool-confirm-baseline" class="btn mini-test-btn" type="button" ${confirming ? "disabled" : ""}>${confirming ? "记录中..." : diff.status === "initial" ? "建立周更基线" : "记录为已核对"}</button>
+          <span>只记录 revision 与入口指纹，不改账号绑定</span>
+        </div>`
+      : diff.affectedAccountIds.length
+        ? `<div class="proxy-gate-diagnostics-hint">先逐账号重新选择入口；所有受影响绑定恢复前不会更新确认基线。</div>`
+        : "";
+  const timestamps = [
+    diff.confirmedAtMs
+      ? `确认 ${new Date(diff.confirmedAtMs).toLocaleString("zh-CN", { hour12: false })}`
+      : "",
+    diff.lastObservedAtMs
+      ? `观察 ${new Date(diff.lastObservedAtMs).toLocaleString("zh-CN", { hour12: false })}`
+      : ""
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `<div class="proxy-pool-diff ${stateClass}">
+    <div class="proxy-pool-diff-head">
+      <div>
+        <div class="proxy-gate-diagnostics-title">代理池周更</div>
+        <div class="proxy-gate-diagnostics-meta">${escapeHtml(status)}${timestamps ? ` · ${escapeHtml(timestamps)}` : ""}</div>
+      </div>
+      ${diff.currentRevision ? `<code>${escapeHtml(diff.currentRevision.slice(0, 12))}</code>` : ""}
+    </div>
+    <div class="proxy-gate-diagnostics-metrics">
+      <span>新增 ${diff.entriesAdded.length}</span>
+      <span>删除 ${diff.entriesRemoved.length}</span>
+      <span>变化 ${diff.entriesChanged.length}</span>
+      <span class="${diff.affectedAccountIds.length ? "warning" : ""}">受影响 ${diff.affectedAccountIds.length}</span>
+    </div>
+    ${changes.length ? `<div class="proxy-pool-diff-list">${rows}${changes.length > 10 ? `<div class="proxy-gate-diagnostics-hint">另有 ${changes.length - 10} 个入口变化未展开</div>` : ""}</div>` : ""}
+    ${affected}
+    ${diff.cacheError ? `<div class="proxy-gate-diagnostics-detail">快照缓存：${escapeHtml(diff.cacheError)}</div>` : ""}
+    ${diff.error ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(diff.error)}</div>` : ""}
+    ${confirmButton}
+    ${errorMarkup}
+  </div>`;
+}
+
+type ProxyGateSetupModal = Extract<ModalMode, { kind: "proxy-gate-setup" }>;
+
+function proxyGateSetupModal(
+  setup: ProxyGateSetupSnapshot | null,
+  returnToSettings: SettingsModal | null = null
+): ProxyGateSetupModal {
+  const gateCandidates = setup?.gateCandidates ?? [];
+  const poolCandidates = setup?.poolCandidates ?? [];
+  const currentGate = gateCandidates.find((candidate) => candidate.current);
+  const selectedPool = poolCandidates.find((candidate) => candidate.selected);
+  return {
+    kind: "proxy-gate-setup",
+    setup,
+    selectedGatePath:
+      currentGate?.path ??
+      (gateCandidates.length === 1 ? gateCandidates[0]?.path ?? null : null),
+    selectedPoolPath: selectedPool?.path ?? null,
+    manualPoolPath: selectedPool?.path ?? "",
+    poolSelectionMode: "candidate",
+    probe: null,
+    busy: null,
+    generation: 0,
+    error: null,
+    notice: null,
+    returnToSettings
+  };
+}
+
+function proxyGateSetupPoolPath(modalState: ProxyGateSetupModal): string {
+  if (modalState.poolSelectionMode === "manual") {
+    return modalState.manualPoolPath.trim();
+  }
+  return modalState.selectedPoolPath?.trim() ?? "";
+}
+
+function focusProxyGateSetupInitial(): void {
+  const dialog = document.querySelector<HTMLElement>(".proxy-gate-setup-card");
+  if (!dialog || dialog.contains(document.activeElement)) return;
+  const target = Array.from(
+    dialog.querySelectorAll<HTMLElement>(
+      "select:not([disabled]), input:not([disabled]), button:not([disabled])"
+    )
+  ).find((element) => element.getClientRects().length > 0);
+  (target ?? dialog).focus();
+}
+
+function renderProxyGateSetupModal(): string {
+  if (modal.kind !== "proxy-gate-setup") return "";
+  const setupModal = modal;
+  const setup = setupModal.setup;
+  const busy = setupModal.busy !== null;
+  const gateCandidates = setup?.gateCandidates ?? [];
+  const poolCandidates = setup?.poolCandidates ?? [];
+  const selectedGate = gateCandidates.find(
+    (candidate) => candidate.path === setupModal.selectedGatePath
+  );
+  const selectedPoolPath = proxyGateSetupPoolPath(setupModal);
+  const canApply = Boolean(
+    setup?.applyAllowed &&
+      selectedGate?.compatible &&
+      selectedPoolPath &&
+      !busy
+  );
+  const availableProbeCount =
+    setupModal.probe?.entries.filter((entry) => entry.health === "available").length ?? 0;
+  const checkedAt = setup
+    ? new Date(setup.checkedAtMs).toLocaleString("zh-CN", { hour12: false })
+    : "";
+  const lastProbeAt = setup?.lastProbeAtMs
+    ? new Date(setup.lastProbeAtMs).toLocaleString("zh-CN", { hour12: false })
+    : "尚未检测";
+  const gateOptions = gateCandidates.length
+    ? `<option value="">请选择 Gate 程序</option>${gateCandidates
+        .map((candidate: ProxyGateExecutableCandidate) => {
+          const suffix = [
+            candidate.version ?? "版本未知",
+            candidate.protocolVersion != null
+              ? `PGCP/${candidate.protocolVersion}`
+              : "PGCP/1 待握手",
+            candidate.current ? "当前使用" : "",
+            candidate.compatible ? "兼容" : "不兼容",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<option value="${escapeHtml(candidate.path)}"${candidate.path === setupModal.selectedGatePath ? " selected" : ""}>${escapeHtml(`${suffix} · ${candidate.source}`)}</option>`;
+        })
+        .join("")}`
+    : `<option value="">未发现 Gate 程序</option>`;
+  const poolOptions = poolCandidates.length
+    ? `<option value="">请选择代理池</option>${poolCandidates
+        .map((candidate) => {
+          const suffix = [
+            candidate.entryCount == null ? "入口数未知" : `${candidate.entryCount} 个入口`,
+            candidate.error ? `错误：${candidate.error}` : "",
+            candidate.selected ? "当前使用" : "",
+            candidate.source,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<option value="${escapeHtml(candidate.path)}"${setupModal.poolSelectionMode === "candidate" && candidate.path === setupModal.selectedPoolPath ? " selected" : ""}>${escapeHtml(suffix)}</option>`;
+        })
+        .join("")}`
+    : `<option value="">未自动发现 sidecar.yaml</option>`;
+  const probeEntries = setupModal.probe?.entries ?? [];
+  const probeHtml = setupModal.probe
+    ? `<div class="proxy-gate-setup-probe ${setupModal.probe.available ? "ok" : "error"}">
+        <div class="proxy-gate-setup-probe-head">
+          <strong>${setupModal.probe.available ? `检测完成 · 可用 ${availableProbeCount}/${probeEntries.length}` : "检测失败"}</strong>
+          ${setupModal.probe.revision ? `<code>revision ${escapeHtml(setupModal.probe.revision.slice(0, 12))}</code>` : ""}
+        </div>
+        ${setupModal.probe.error ? `<div class="proxy-gate-setup-error">${escapeHtml(setupModal.probe.error)}</div>` : ""}
+        ${
+          probeEntries.length
+            ? `<div class="proxy-gate-setup-entries">${probeEntries
+                .map(
+                  (entry) =>
+                    `<div class="proxy-gate-setup-entry ${escapeHtml(entry.health)}">
+                      <span>${escapeHtml(proxyGateHealthText(entry.health, entry.latencyMs))}</span>
+                      <span title="${escapeHtml(entry.entryId)}">${escapeHtml(entry.displayName)}</span>
+                    </div>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+      </div>`
+    : "";
+
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="proxy-gate-setup-title" aria-describedby="proxy-gate-setup-description">
+      <div class="modal-card proxy-gate-setup-card" tabindex="-1" aria-busy="${busy}">
+        <div class="proxy-gate-setup-heading">
+          <div>
+            <div id="proxy-gate-setup-title" class="modal-title">Proxy Gate 首次配置向导</div>
+            <div id="proxy-gate-setup-description" class="modal-desc">选择 Gate 和机场订阅生成的 sidecar.yaml。向导只写叠号应用数据目录，不修改系统代理、TUN 或防火墙。</div>
+          </div>
+          <span class="shortcut-status-pill ${setup?.required ? "err" : setup?.applyAllowed ? "ok" : ""}">${setup?.required ? "需要配置" : "配置已存在"}</span>
+        </div>
+
+        ${
+          setup
+            ? `<div class="proxy-gate-setup-summary">
+                <span>Path ${escapeHtml(setup.currentExePath)}</span>
+                <span>Gate ${setup.gateRunning ? "运行中" : "未运行"}</span>
+                <span>控制面 ${setup.controlAvailable ? "可用" : "不可用"}</span>
+                <span>最近检测 ${escapeHtml(lastProbeAt)}</span>
+              </div>`
+            : `<div class="proxy-gate-setup-loading">正在发现本地 Gate、代理池和现有配置...</div>`
+        }
+
+        <div class="proxy-gate-setup-grid">
+          <div class="proxy-gate-setup-section">
+            <label class="proxy-gate-setup-step" for="proxy-gate-setup-exe"><span>1</span><strong>Gate 程序</strong></label>
+            <select id="proxy-gate-setup-exe" class="modal-input" ${busy || gateCandidates.length === 0 ? "disabled" : ""}>${gateOptions}</select>
+            <div class="modal-hint">${selectedGate ? `${escapeHtml(selectedGate.source)} · ${escapeHtml(selectedGate.path)}` : "未选择。发现多个候选时不会自动猜测。"}</div>
+          </div>
+
+          <div class="proxy-gate-setup-section">
+            <label class="proxy-gate-setup-step" for="proxy-gate-setup-pool"><span>2</span><strong>代理池</strong></label>
+            <select id="proxy-gate-setup-pool" class="modal-input" ${busy || poolCandidates.length === 0 ? "disabled" : ""}>${poolOptions}</select>
+            <input id="proxy-gate-setup-manual-pool" class="modal-input" maxlength="1024" aria-label="代理池 sidecar.yaml 绝对路径" placeholder="也可输入 sidecar.yaml 的绝对路径" value="${escapeHtml(setupModal.manualPoolPath)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <div class="modal-hint">${selectedPoolPath ? `将使用：${escapeHtml(selectedPoolPath)}` : "请选择自动发现项，或手工输入绝对路径。"}</div>
+          </div>
+        </div>
+
+        ${
+          setup?.environmentOverrides.length
+            ? `<div class="proxy-gate-setup-error" role="alert">检测到环境变量覆盖，应用已禁用：${escapeHtml(setup.environmentOverrides.join(" | "))}。请移除覆盖后重启叠号。</div>`
+            : ""
+        }
+        ${setup?.error ? `<div class="proxy-gate-setup-error" role="alert">${escapeHtml(setup.error)}</div>` : ""}
+        ${setupModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert" aria-live="assertive">${escapeHtml(setupModal.error)}</div>` : ""}
+        ${setupModal.notice ? `<div class="proxy-gate-setup-success" role="status" aria-live="polite">${escapeHtml(setupModal.notice)}</div>` : ""}
+        ${probeHtml}
+
+        <div class="proxy-gate-setup-actions">
+          <button id="proxy-gate-setup-refresh-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${setupModal.busy === "refresh" ? "刷新中..." : "刷新发现"}</button>
+          <button id="proxy-gate-setup-probe-btn" class="btn" type="button" ${!canApply || setup?.applyAllowed === false ? "disabled" : ""}>${setupModal.busy === "probe" ? "检测中..." : "检测并排序"}</button>
+          <button id="proxy-gate-setup-save-btn" class="btn" type="button" ${!canApply ? "disabled" : ""}>${setupModal.busy === "apply" ? "保存中..." : "仅保存配置"}</button>
+          <button id="proxy-gate-setup-start-btn" class="btn primary" type="button" ${!canApply ? "disabled" : ""}>${setupModal.busy === "start" ? "启动中..." : "保存并启动"}</button>
+        </div>
+
+        <div class="modal-footer">
+          <span class="modal-hint">${escapeHtml(checkedAt ? `发现时间 ${checkedAt}` : "")}</span>
+          <button id="proxy-gate-setup-later-btn" class="btn" type="button" ${busy ? "disabled" : ""}>以后再说</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+type SettingsModal = Extract<ModalMode, { kind: "settings" }>;
 
 let directTopicsOpen = false;
 let pendingScrollMessageId: string | null = null;
@@ -1523,6 +2334,13 @@ function clearHoverPrewarmTimer(): void {
 
 let modal: ModalMode = { kind: "none" };
 let modalReturnStack: ModalMode[] = [];
+let proxyPoolWatchDiff: ProxyPoolRevisionDiff | null = null;
+let proxyPoolWatchError: string | null = null;
+let proxyPoolWatchChecking = false;
+let proxyPoolWatchLastCheckedAtMs = 0;
+let proxyPoolWatchInFlight: Promise<void> | null = null;
+let proxyPoolWatchRequestSeq = 0;
+let proxyPoolWatchDismissedKey = loadProxyPoolWatchDismissedKey();
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
@@ -2127,6 +2945,11 @@ const updateState: {
   error: string | null;
   outcomeStatus: string | null;
   outcomeMessage: string | null;
+  backups: UpdateBackupInfo[];
+  backupsLoading: boolean;
+  backupsError: string | null;
+  restoreScheduling: boolean;
+  restoreMessage: string | null;
   lastCheckedAt: number;
   lastFailedAt: number;
 } = {
@@ -2137,6 +2960,11 @@ const updateState: {
   error: null,
   outcomeStatus: null,
   outcomeMessage: null,
+  backups: [],
+  backupsLoading: false,
+  backupsError: null,
+  restoreScheduling: false,
+  restoreMessage: null,
   lastCheckedAt: 0,
   lastFailedAt: 0,
 };
@@ -4884,6 +5712,49 @@ async function maybeAutoCheckForUpdates(): Promise<void> {
   }
 }
 
+async function loadUpdateBackups(): Promise<void> {
+  if (updateState.backupsLoading || updateState.installing) return;
+  updateState.backupsLoading = true;
+  updateState.backupsError = null;
+  if (modal.kind === "update") rerenderPreservingScroll();
+  try {
+    updateState.backups = await invoke<UpdateBackupInfo[]>("list_update_backups");
+  } catch (err) {
+    updateState.backupsError = String(err);
+  } finally {
+    updateState.backupsLoading = false;
+    if (modal.kind === "update") rerenderPreservingScroll();
+  }
+}
+
+async function scheduleUpdateRestore(backupId: string): Promise<void> {
+  if (
+    updateState.installing ||
+    updateState.restoreScheduling ||
+    !backupId
+  ) return;
+  const confirmed = window.confirm(
+    "恢复会用备份中的账号与 Proxy Gate 配置覆盖当前文件。安排成功后，Proxy Gate 会停止，叠号会在几秒内自动退出；请确认所有修改都已保存。重新启动叠号时会先恢复备份。是否继续？"
+  );
+  if (!confirmed) return;
+  updateState.restoreScheduling = true;
+  updateState.restoreMessage = null;
+  updateState.error = null;
+  rerenderPreservingScroll();
+  try {
+    const backup = await invoke<UpdateBackupInfo>("schedule_update_restore", {
+      backupId,
+    });
+    updateState.restoreMessage =
+      `已校验 ${backup.backupId}。叠号正在自动退出；重新启动后会在 Proxy Gate 初始化前恢复备份。`;
+  } catch (err) {
+    updateState.error = String(err);
+  } finally {
+    updateState.restoreScheduling = false;
+    rerenderPreservingScroll();
+  }
+}
+
 async function runDownloadAndInstall(): Promise<void> {
   const res = updateState.result;
   if (!res?.downloadUrl || updateState.checking || updateState.installing) return;
@@ -4907,6 +5778,7 @@ async function runDownloadAndInstall(): Promise<void> {
         downloadUrl: res.downloadUrl,
         sha256: res.sha256,
         filename: res.filename,
+        signedManifest: res.signedManifest,
       },
     });
     updateState.outcomeStatus = outcome.status;
@@ -5026,6 +5898,9 @@ async function setModal(
     }
   }
   render();
+  if (next.kind === "update" && snapshot?.platform === "windows") {
+    void loadUpdateBackups();
+  }
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -5042,12 +5917,228 @@ async function setModal(
     document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
   } else if (next.kind === "settings") {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
+  } else if (next.kind === "proxy-gate-setup" && next.setup) {
+    requestAnimationFrame(focusProxyGateSetupInitial);
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   }
 }
 
 let navSwitchGen = 0;
+
+function mergeProxyGateSetupSnapshot(
+  setupModal: ProxyGateSetupModal,
+  setup: ProxyGateSetupSnapshot
+): void {
+  const gatePaths = new Set(setup.gateCandidates.map((candidate) => candidate.path));
+  const poolPaths = new Set(setup.poolCandidates.map((candidate) => candidate.path));
+  const currentGate = setup.gateCandidates.find((candidate) => candidate.current);
+  const selectedPool = setup.poolCandidates.find((candidate) => candidate.selected);
+  setupModal.setup = setup;
+  setupModal.selectedGatePath =
+    setupModal.selectedGatePath && gatePaths.has(setupModal.selectedGatePath)
+      ? setupModal.selectedGatePath
+      : currentGate?.path ??
+        (setup.gateCandidates.length === 1 ? setup.gateCandidates[0]?.path ?? null : null);
+  setupModal.selectedPoolPath =
+    setupModal.selectedPoolPath && poolPaths.has(setupModal.selectedPoolPath)
+      ? setupModal.selectedPoolPath
+      : selectedPool?.path ??
+        (setup.poolCandidates.length === 1 ? setup.poolCandidates[0]?.path ?? null : null);
+  if (setupModal.poolSelectionMode === "candidate" && setupModal.selectedPoolPath) {
+    setupModal.manualPoolPath = setupModal.selectedPoolPath;
+  }
+}
+
+async function loadProxyGateSetup(
+  setupModal: ProxyGateSetupModal,
+  nextBusy: "refresh" | "apply" = "refresh"
+): Promise<void> {
+  const generation = ++setupModal.generation;
+  setupModal.busy = nextBusy;
+  setupModal.error = null;
+  setupModal.probe = null;
+  setupModal.notice = null;
+  render();
+  try {
+    const setup = await invoke<ProxyGateSetupSnapshot>("get_proxy_gate_setup");
+    if (
+      modal !== setupModal ||
+      setupModal.generation !== generation
+    ) {
+      return;
+    }
+    mergeProxyGateSetupSnapshot(setupModal, setup);
+  } catch (err) {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.error = String(err);
+    }
+  } finally {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.busy = null;
+      render();
+      requestAnimationFrame(focusProxyGateSetupInitial);
+    }
+  }
+}
+
+async function openProxyGateSetupModal(
+  returnToSettings: SettingsModal | null = null
+): Promise<void> {
+  const setupModal = proxyGateSetupModal(null, returnToSettings);
+  await setModal(setupModal);
+  await loadProxyGateSetup(setupModal);
+}
+
+async function openProxyGateBatchMigrationModal(
+  returnToSettings: SettingsModal | null = null
+): Promise<void> {
+  const batchModal: Extract<ModalMode, { kind: "proxy-gate-batch" }> = {
+    kind: "proxy-gate-batch",
+    setup: null,
+    gateSnapshot: null,
+    report: null,
+    sourcePath: "",
+    entryId: "",
+    loading: true,
+    busy: null,
+    returnToSettings,
+  };
+  await setModal(batchModal);
+  const [setupResult, gateResult, reportResult] = await Promise.allSettled([
+    invoke<ProxyGateSetupSnapshot>("get_proxy_gate_setup"),
+    invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot"),
+    invoke<ProxyGateMigrationReport | null>(
+      "get_proxy_gate_account_migration",
+      {}
+    ),
+  ]);
+  if (modal !== batchModal) return;
+  batchModal.setup = setupResult.status === "fulfilled" ? setupResult.value : null;
+  batchModal.gateSnapshot =
+    gateResult.status === "fulfilled" ? gateResult.value : null;
+  batchModal.report =
+    reportResult.status === "fulfilled" ? reportResult.value : null;
+  if (batchModal.report) {
+    batchModal.sourcePath = batchModal.report.poolSourcePath;
+    batchModal.entryId = batchModal.report.entryId;
+  } else if (batchModal.gateSnapshot) {
+    const assignments = batchModal.gateSnapshot.assignments ?? [];
+    batchModal.entryId =
+      [...batchModal.gateSnapshot.entries]
+        .filter(
+          (entry) =>
+            proxyGateEntryOccupiedCount(entry, assignments) === 0 &&
+            entry.health !== "unavailable"
+        )
+        .sort((left, right) => {
+          const rank =
+            proxyGateHealthRank(left.health) -
+            proxyGateHealthRank(right.health);
+          if (rank !== 0) return rank;
+          const duplicates =
+            Math.max(1, left.duplicateCount ?? 1) -
+            Math.max(1, right.duplicateCount ?? 1);
+          if (duplicates !== 0) return duplicates;
+          const latency =
+            (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+            (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+          return latency || left.entryId.localeCompare(right.entryId);
+        })[0]?.entryId ?? "";
+  }
+  batchModal.loading = false;
+  batchModal.error = [setupResult, gateResult, reportResult]
+    .filter((result) => result.status === "rejected")
+    .map((result) =>
+      result.status === "rejected" ? String(result.reason) : ""
+    )
+    .filter(Boolean)
+    .join("；");
+  render();
+}
+
+async function probeProxyGateSetupSelection(
+  setupModal: ProxyGateSetupModal
+): Promise<void> {
+  const exePath = setupModal.selectedGatePath?.trim() ?? "";
+  const poolPath = proxyGateSetupPoolPath(setupModal);
+  if (!exePath || !poolPath) {
+    setupModal.error = "请先选择 Gate 程序和代理池";
+    render();
+    return;
+  }
+  const generation = ++setupModal.generation;
+  setupModal.busy = "probe";
+  setupModal.error = null;
+  setupModal.notice = null;
+  setupModal.probe = null;
+  render();
+  try {
+    const probe = await invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_setup", {
+      exePath,
+      poolPath,
+    });
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.probe = probe;
+      if (probe.error) setupModal.error = probe.error;
+    }
+  } catch (err) {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.error = String(err);
+    }
+  } finally {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.busy = null;
+      render();
+      requestAnimationFrame(focusProxyGateSetupInitial);
+    }
+  }
+}
+
+async function applyProxyGateSetupSelection(
+  setupModal: ProxyGateSetupModal,
+  keepRunning: boolean
+): Promise<void> {
+  const exePath = setupModal.selectedGatePath?.trim() ?? "";
+  const poolPath = proxyGateSetupPoolPath(setupModal);
+  if (!exePath || !poolPath) {
+    setupModal.error = "请先选择 Gate 程序和代理池";
+    render();
+    return;
+  }
+  const generation = ++setupModal.generation;
+  setupModal.busy = keepRunning ? "start" : "apply";
+  setupModal.error = null;
+  setupModal.notice = null;
+  setupModal.probe = null;
+  render();
+  try {
+    const setup = await invoke<ProxyGateSetupSnapshot>("apply_proxy_gate_setup", {
+      exePath,
+      poolPath,
+      keepRunning,
+    });
+    if (modal === setupModal && setupModal.generation === generation) {
+      mergeProxyGateSetupSnapshot(setupModal, setup);
+      setupModal.probe = null;
+      setupModal.notice = keepRunning
+        ? "配置已保存，Proxy Gate 已启动。请继续点击“检测并排序”确认入口可用性。"
+        : setup.gateRunning
+          ? "配置已保存，Proxy Gate 保持运行。"
+          : "配置已保存，Proxy Gate 未启动。需要使用时请点击“保存并启动”。";
+    }
+  } catch (err) {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.error = String(err);
+    }
+  } finally {
+    if (modal === setupModal && setupModal.generation === generation) {
+      setupModal.busy = null;
+      render();
+      requestAnimationFrame(focusProxyGateSetupInitial);
+    }
+  }
+}
 
 async function callCommand(
   cmd: string,
@@ -5120,7 +6211,8 @@ async function callCommand(
     return true;
   } catch (err) {
     if (
-      (cmd === "add_account" && modal.kind === "add") ||
+      ((cmd === "add_account" || cmd === "add_account_with_proxy_gate") &&
+        modal.kind === "add") ||
       (cmd === "rename_account" && modal.kind === "rename") ||
       (cmd === "clear_account_data" && modal.kind === "rename") ||
       (cmd === "import_account_cookies" && modal.kind === "rename") ||
@@ -5141,6 +6233,82 @@ async function callCommand(
     busy = false;
     render();
     restoreScrollPosition();
+  }
+}
+
+async function loadProxyGateForModal(currentModal: AccountModal): Promise<void> {
+  if (currentModal.gateLoading) return;
+  currentModal.gateLoading = true;
+  currentModal.gateError = null;
+  currentModal.gatePoolDiff = null;
+  currentModal.gatePoolDiffError = null;
+  render();
+  try {
+    const [gateResult, probeResult, poolDiffResult] = await Promise.allSettled([
+      invoke<ProxyGateSnapshot>("get_proxy_gate_snapshot"),
+      invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
+      invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+    ]);
+    if (modal !== currentModal) return;
+    const errors: string[] = [];
+    if (gateResult.status === "fulfilled") {
+      currentModal.gateSnapshot = gateResult.value;
+      if (!gateResult.value.available && gateResult.value.error) {
+        errors.push(gateResult.value.error);
+      }
+    } else {
+      errors.push(`读取 Gate 状态失败：${String(gateResult.reason)}`);
+    }
+    if (probeResult.status === "fulfilled") {
+      currentModal.gateProbe = probeResult.value;
+      if (!probeResult.value.available && probeResult.value.error) {
+        errors.push(probeResult.value.error);
+      }
+    } else {
+      errors.push(`健康检测失败：${String(probeResult.reason)}`);
+    }
+    if (poolDiffResult.status === "fulfilled") {
+      currentModal.gatePoolDiff = poolDiffResult.value;
+      acceptProxyPoolWatchResult(poolDiffResult.value);
+    } else {
+      currentModal.gatePoolDiffError = String(poolDiffResult.reason);
+      acceptProxyPoolWatchResult(
+        proxyPoolWatchDiff,
+        currentModal.gatePoolDiffError
+      );
+    }
+    const gate = currentModal.gateSnapshot;
+    const probe = currentModal.gateProbe;
+    if (!gate && !probe) {
+      currentModal.gateError = errors.join("；") || "Proxy Gate 数据不可用";
+      return;
+    }
+    const assignment =
+      currentModal.kind === "rename"
+        ? proxyGateAssignmentFor(
+            gate?.assignments ?? [],
+            currentModal.account.providerId,
+            currentModal.account.uuid
+          )
+        : undefined;
+    const entries = proxyGatePickerEntries(currentModal);
+    const needsExplicitChoice = proxyGateAccountNeedsExplicitGateChoice(
+      currentModal,
+      assignment
+    );
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
+        currentModal,
+        entries,
+        assignment,
+        needsExplicitChoice
+      ) || undefined;
+    currentModal.gateError = errors.length ? errors.join("；") : null;
+  } catch (err) {
+    if (modal === currentModal) currentModal.gateError = String(err);
+  } finally {
+    currentModal.gateLoading = false;
+    if (modal === currentModal) render();
   }
 }
 
@@ -5223,6 +6391,44 @@ function renderUpdateModal(): string {
     bodyHtml += `<div class="update-error-box">${escapeHtml(tBackend(updateState.error))}</div>`;
   }
 
+  if (snapshot?.platform === "windows") {
+    const backupRows = updateState.backups.length
+      ? updateState.backups
+          .slice(0, 5)
+          .map((backup) => {
+            const createdAt = new Date(backup.createdAtMs).toLocaleString("zh-CN", {
+              hour12: false,
+            });
+            return `<div class="update-backup-row">
+              <div>
+                <strong>v${escapeHtml(backup.currentVersion)} → v${escapeHtml(backup.targetVersion)}</strong>
+                <div class="modal-desc">${escapeHtml(createdAt)} · 可恢复 ${backup.restorableFileCount} 个文件</div>
+              </div>
+              <button class="btn mini-test-btn" type="button"
+                data-update-restore-backup="${escapeHtml(backup.backupId)}"
+                ${!backup.verified || backup.restorableFileCount === 0 || updateState.restoreScheduling ? "disabled" : ""}>
+                ${backup.verified ? "恢复此备份" : "校验失败"}
+              </button>
+            </div>`;
+          })
+          .join("")
+      : `<div class="modal-desc">${updateState.backupsLoading ? "正在扫描更新备份..." : "暂未找到可恢复的更新前备份。"}</div>`;
+    bodyHtml += `<div class="setting-field">
+      <div class="setting-field-head">
+        <div>
+          <strong>更新前安全备份</strong>
+          <div class="modal-desc">恢复会在下次启动叠号时、Proxy Gate 初始化前执行，并覆盖备份中的账号与 Gate 配置。</div>
+        </div>
+        <button id="update-refresh-backups-btn" class="btn mini-test-btn" type="button" ${updateState.backupsLoading ? "disabled" : ""}>
+          ${updateState.backupsLoading ? "扫描中..." : "刷新备份"}
+        </button>
+      </div>
+      ${updateState.backupsError ? `<div class="update-error-box">${escapeHtml(updateState.backupsError)}</div>` : ""}
+      ${updateState.restoreMessage ? `<div class="update-outcome-box">${escapeHtml(updateState.restoreMessage)}</div>` : ""}
+      ${backupRows}
+    </div>`;
+  }
+
   const canInstall = hasUpdate && Boolean(res?.downloadUrl);
   const disablePrimary =
     updateState.checking ||
@@ -5287,11 +6493,191 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function renderProxyGateBatchMigrationModal(): string {
+  if (modal.kind !== "proxy-gate-batch") return "";
+  const setup = modal.setup;
+  const report = modal.report;
+  const selectedSourcePath = modal.sourcePath;
+  const selectedEntryId = modal.entryId;
+  const assignments = modal.gateSnapshot?.assignments ?? [];
+  const entryOptions = [...(modal.gateSnapshot?.entries ?? [])]
+    .map((entry) => ({
+      ...entry,
+      duplicateCount: Math.max(1, entry.duplicateCount ?? 1),
+      occupiedCount: proxyGateEntryOccupiedCount(entry, assignments),
+    }))
+    .sort((left, right) => {
+      const occupancy =
+        Number(left.occupiedCount > 0) - Number(right.occupiedCount > 0);
+      if (occupancy !== 0) return occupancy;
+      const rank =
+        proxyGateHealthRank(left.health) - proxyGateHealthRank(right.health);
+      if (rank !== 0) return rank;
+      const duplicates = left.duplicateCount - right.duplicateCount;
+      if (duplicates !== 0) return duplicates;
+      const latency =
+        (left.latencyMs ?? Number.MAX_SAFE_INTEGER) -
+        (right.latencyMs ?? Number.MAX_SAFE_INTEGER);
+      return latency || left.entryId.localeCompare(right.entryId);
+    });
+  const selectedEntryUsable = entryOptions.some(
+    (entry) =>
+      entry.entryId === selectedEntryId &&
+      entry.occupiedCount === 0 &&
+      entry.health !== "unavailable"
+  );
+  const poolOptions = [
+    ...(setup?.poolCandidates ?? []),
+    ...(setup?.selectedPoolPath &&
+    !(setup.poolCandidates ?? []).some(
+      (candidate) => candidate.path === setup.selectedPoolPath
+    )
+      ? [
+          {
+            path: setup.selectedPoolPath,
+            source: "当前已生效",
+            selected: true,
+            entryCount: null,
+            revision: null,
+            modifiedAtMs: null,
+            error: null,
+          },
+        ]
+      : []),
+  ];
+  const resultByAccount = new Map(
+    (report?.results ?? []).map((result) => [result.accountId, result])
+  );
+  const pending = report?.results.filter(
+    (result) =>
+      result.status === "pending" ||
+      result.status === "failed" ||
+      result.status === "running"
+  ) ?? [];
+  const retryable =
+    report?.results.filter(
+      (result) => result.status === "failed" || result.status === "running"
+    ) ?? [];
+  const eligibleRows =
+    report?.eligibleAccounts
+      .map((account) => {
+        const result = resultByAccount.get(account.accountId);
+        const allocatedEntry = result?.allocatedEntry ?? account.allocatedEntry;
+        return `<div class="proxy-gate-diagnostics-item ${
+          result?.status === "failed"
+            ? "error"
+            : result?.status === "migrated"
+              ? "ok"
+              : "warning"
+        }">
+          <div class="proxy-gate-diagnostics-item-head">
+            <span>${escapeHtml(account.alias)} · ${escapeHtml(account.currentMode)}</span>
+            <code>${escapeHtml(result?.status ?? "pending")}</code>
+          </div>
+          <div class="proxy-gate-diagnostics-detail">${escapeHtml(account.accountId)}</div>
+          ${allocatedEntry ? `<div class="proxy-gate-diagnostics-detail">目标入口：${escapeHtml(allocatedEntry.displayName)} · ${escapeHtml(allocatedEntry.entryId)} · ${escapeHtml(proxyGateHealthText(allocatedEntry.health, allocatedEntry.latencyMs))}${allocatedEntry.duplicateCount > 1 ? ` · 同链 ${allocatedEntry.duplicateCount} 项` : ""}</div>` : ""}
+          ${result?.endpoint ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(result.endpoint)}</div>` : ""}
+          ${result?.error ? `<div class="proxy-gate-diagnostics-hint">${escapeHtml(result.error)}</div>` : ""}
+        </div>`;
+      })
+      .join("") ?? "";
+  const ineligibleRows =
+    report?.ineligibleAccounts
+      .map(
+        (account) => `<div class="proxy-gate-diagnostics-item warning">
+          <div class="proxy-gate-diagnostics-item-head">
+            <span>${escapeHtml(account.alias)}</span>
+            <code>${escapeHtml(account.code)}</code>
+          </div>
+          <div class="proxy-gate-diagnostics-detail">${escapeHtml(account.detail)}</div>
+        </div>`
+      )
+      .join("") ?? "";
+  const checkedAt = report
+    ? new Date(report.updatedAtMs).toLocaleString("zh-CN", { hour12: false })
+    : "";
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+      <div class="modal-card settings-modal-card">
+        <div class="modal-title">${tHtml("旧账号批量迁移到 Proxy Gate")}</div>
+        <div class="modal-hint">${tHtml("先选择 Gate 当前已生效的代理池来源和首选空闲入口。预检会为每个账号分配不同的入口与静态代理链，并校验候选数量；执行时逐账号绑定、校验并原子保存，失败账号不会阻断其他账号。")}</div>
+        <label class="setting-row" for="proxy-gate-batch-source">
+          <span class="setting-label">${tHtml("代理池来源（必须明确选择）")}</span>
+          <select id="proxy-gate-batch-source" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
+            <option value="">${tHtml("请选择 sidecar.yaml")}</option>
+            ${poolOptions
+              .map(
+                (candidate) =>
+                  `<option value="${escapeHtml(candidate.path)}" ${candidate.path === selectedSourcePath ? "selected" : ""}>${escapeHtml(candidate.path)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <label class="setting-row" for="proxy-gate-batch-entry">
+          <span class="setting-label">${tHtml("首选空闲入口（其余入口自动错开）")}</span>
+          <select id="proxy-gate-batch-entry" class="modal-input setting-select" ${modal.busy ? "disabled" : ""}>
+            <option value="">${tHtml("请选择 Proxy Gate 入口")}</option>
+            ${entryOptions
+              .map(
+                (entry) =>
+                  `<option value="${escapeHtml(entry.entryId)}" ${entry.entryId === selectedEntryId ? "selected" : ""} ${entry.occupiedCount > 0 || entry.health === "unavailable" ? "disabled" : ""}>${escapeHtml(`${entry.displayName} · ${proxyGateHealthText(entry.health, entry.latencyMs)}${entry.occupiedCount > 0 ? ` · 已被 ${entry.occupiedCount} 个账号占用` : ""}${entry.duplicateCount > 1 ? ` · 同链 ${entry.duplicateCount} 项` : ""}`)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        ${!selectedEntryUsable && selectedEntryId ? `<div class="modal-hint">${tHtml("当前选择的首选入口已被占用或不可用，请改选未占用入口。")}</div>` : ""}
+        <div class="modal-footer">
+          <button id="proxy-gate-batch-plan" class="btn primary" type="button" ${modal.busy || !selectedSourcePath || !selectedEntryUsable ? "disabled" : ""}>${modal.busy === "plan" ? t("检查中...") : t("生成预检报告")}</button>
+        </div>
+        ${
+          report
+            ? `<div class="proxy-gate-diagnostics ${
+                report.status === "invalid"
+                  ? "error"
+                  : report.status === "completed"
+                    ? "ok"
+                    : "warning"
+              }">
+              <div class="proxy-gate-diagnostics-summary">
+                <div class="proxy-gate-diagnostics-title">${tHtml("计划 ID：{0}", report.planId)}</div>
+                <div class="proxy-gate-diagnostics-meta">${escapeHtml(checkedAt)} · revision ${escapeHtml(report.poolRevision)}</div>
+              </div>
+              <div class="proxy-gate-diagnostics-metrics">
+                <span>${tHtml("可迁移 {0}", report.eligibleAccounts.length)}</span>
+                <span>${tHtml("不可迁移 {0}", report.ineligibleAccounts.length)}</span>
+                <span>${tHtml("已迁移 {0}", report.results.filter((result) => result.status === "migrated").length)}</span>
+                <span>${tHtml("失败 {0}", report.results.filter((result) => result.status === "failed").length)}</span>
+              </div>
+              ${report.error ? `<div class="proxy-gate-diagnostics-detail">${escapeHtml(report.error)}</div>` : ""}
+              ${eligibleRows ? `<div class="proxy-gate-diagnostics-list">${eligibleRows}</div>` : ""}
+              ${ineligibleRows ? `<div class="proxy-gate-diagnostics-list">${ineligibleRows}</div>` : ""}
+              <div class="proxy-gate-diagnostics-hint">${report.baselineConfirmationBlocked ? t("仍有 {0} 个周更受影响账号；不会自动确认代理池基线。", report.affectedAccountIds.length) : t("迁移工具不会自动确认代理池基线；请核对周更摘要后手动确认。")}</div>
+              <div class="modal-footer">
+                <button id="proxy-gate-batch-execute" class="btn primary" type="button" ${modal.busy || pending.length === 0 ? "disabled" : ""}>${modal.busy === "execute" ? t("迁移中...") : t("执行全部可迁移账号")}</button>
+                <button id="proxy-gate-batch-resume" class="btn" type="button" ${modal.busy || retryable.length === 0 ? "disabled" : ""}>${modal.busy === "resume" ? t("重试中...") : t("只重试失败账号")}</button>
+              </div>
+            </div>`
+            : ""
+        }
+        ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+        <div class="modal-footer">
+          <button id="modal-cancel-btn" class="btn" type="button" ${modal.busy ? "disabled" : ""}>${tHtml("关闭")}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
   if (modal.kind === "update") {
     return renderUpdateModal();
+  }
+  if (modal.kind === "proxy-gate-setup") {
+    return renderProxyGateSetupModal();
+  }
+  if (modal.kind === "proxy-gate-batch") {
+    return renderProxyGateBatchMigrationModal();
   }
   if (modal.kind === "community") {
     const info = modal.data;
@@ -6121,6 +7507,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-hint">${tHtml("也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。")}</div>
       </div>
       ` : ""}
+      ${state.platform === "windows" ? `
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <span class="modal-desc">Proxy Gate 本地隔离网关</span>
+          <span>
+            <button id="settings-open-proxy-gate-batch-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>批量迁移</button>
+            <button id="settings-open-proxy-gate-setup-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>配置向导</button>
+          </span>
+        </div>
+        <div class="modal-hint">选择 Gate 程序与代理订阅生成的 sidecar.yaml；可检测节点健康、按延迟排序，并在周更后确认差异。</div>
+      </div>
+      ` : ""}
       ${!isMobile ? `
       <div class="setting-field">
         <label class="setting-row" for="modal-proto-capture-checkbox">
@@ -6216,13 +7614,45 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           })),
         ]
       : [];
+    const gateAssignment =
+      currentAcc && modal.gateSnapshot
+        ? proxyGateAssignmentFor(
+            modal.gateSnapshot.assignments,
+            currentAcc.providerId,
+            currentAcc.uuid
+          )
+        : undefined;
+    const gateBindingMissing =
+      modal.kind === "rename" &&
+      isProxyGateEndpoint(modal.account.proxyUrl) &&
+      !gateAssignment;
+    const gateNeedsExplicitEntry = proxyGateAccountNeedsExplicitGateChoice(
+      accountModal,
+      gateAssignment
+    );
+    const gateEntries = proxyGatePickerEntries(modal);
+    const selectedGateEntryId = proxyGateResolveSelectedEntryId(
+      accountModal,
+      gateEntries,
+      gateAssignment,
+      gateNeedsExplicitEntry
+    );
+    const gateHasSelectableEntry = gateEntries.some((entry) =>
+      proxyGateEntryIsSelectable(accountModal, gateAssignment, entry)
+    );
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
           ${supportsProxy ? `
-            ${pools.length > 0 ? `
+            ${platform === "windows" ? `
+              <div class="proxy-gate-toolbar">
+                <button id="proxy-gate-toggle" class="btn mini-test-btn" type="button" ${saving || gateNeedsExplicitEntry ? "disabled" : ""}>${modal.gateExpanded ? "改用手动代理 / 代理池" : "从 Proxy Gate 选择"}</button>
+                ${gateAssignment ? `<span class="proxy-gate-bound">${gateAssignment.bindingValid ? "已绑定" : "待重绑"} ${escapeHtml(gateAssignment.displayName)} · ${escapeHtml(gateAssignment.endpoint)}</span>` : gateBindingMissing ? `<span class="proxy-gate-bound">旧绑定缺失 · 需明确选择后重建</span>` : ""}
+              </div>
+            ` : ""}
+            ${!modal.gateExpanded && pools.length > 0 ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
               <select id="modal-proxy-pool-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
                 <option value="" ${!selectedPool ? "selected" : ""}>${tHtml("不使用代理池（独立代理 / 系统直连）")}</option>
@@ -6234,8 +7664,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .join("")}
               </select>
             ` : ""}
-            ${
-              selectedPool
+            ${!modal.gateExpanded && selectedPool
                 ? `
                   <label class="modal-desc" for="modal-proxy-pool-node-select">${tHtml("池内指定节点（可选，默认按账号自动分散）")}</label>
                   <div class="proxy-input-row">
@@ -6252,45 +7681,85 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
                 `
-                : `
+                : ""}
+            ${!modal.gateExpanded && !selectedPool ? `
                   <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
                   <div class="proxy-input-row">
                     <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
+                  ${!isMobilePlatform(state.platform)
+                    ? `
+                      <label class="modal-check-row">
+                        <input id="modal-proxy-via-relay-toggle" class="setting-checkbox" type="checkbox" ${modal.proxyViaRelayDraft ? "checked" : ""} ${saving || proxyTesting ? "disabled" : ""} />
+                        <span>${tHtml("经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）")}</span>
+                      </label>
+                      ${
+                        modal.proxyViaRelayDraft
+                          ? `<div class="modal-hint">${
+                              state.settings.relayProxy?.enabled
+                                ? tHtml("当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。")
+                                : tHtml("尚未在「代理池」中启用全局前置线路；请先在右上角「代理池」设置并开启前置中转。")
+                            }</div>`
+                          : ""
+                      }
+                    `
+                    : ""}
+                ` : ""}
+            ${modal.gateExpanded ? `
+              <div class="proxy-gate-panel">
+                <div class="proxy-gate-actions">
+                  <button id="proxy-gate-probe" class="btn mini-test-btn" type="button" ${modal.gateLoading ? "disabled" : ""}>${modal.gateLoading ? "检测中..." : "检测并排序"}</button>
+                  <button id="proxy-gate-diagnose" class="btn mini-test-btn" type="button" ${modal.gateDiagnosing ? "disabled" : ""}>${modal.gateDiagnosing ? "检查中..." : "诊断周更"}</button>
+                  ${modal.kind === "rename" && gateAssignment ? `<button id="proxy-gate-unassign" class="btn danger-outline mini-test-btn" type="button" ${modal.gateLoading || !gateAssignment.bindingValid ? "disabled" : ""}>解除绑定</button>` : ""}
+                </div>
+                <input id="modal-proxy-gate-search" class="modal-input" maxlength="120" placeholder="搜索入口名称、ID 或类型" value="${escapeHtml(modal.gateSearch ?? "")}" ${modal.gateLoading ? "disabled" : ""} />
+                <select id="modal-proxy-gate-select" class="modal-input" ${modal.gateLoading || !gateHasSelectableEntry ? "disabled" : ""}>
                   ${
-                    !isMobilePlatform(state.platform)
-                      ? `
-                        <label class="modal-check-row">
-                          <input id="modal-proxy-via-relay-toggle" class="setting-checkbox" type="checkbox" ${modal.proxyViaRelayDraft ? "checked" : ""} ${saving || proxyTesting ? "disabled" : ""} />
-                          <span>${tHtml("经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）")}</span>
-                        </label>
-                        ${
-                          modal.proxyViaRelayDraft
-                            ? `<div class="modal-hint">${
-                                state.settings.relayProxy?.enabled
-                                  ? tHtml("当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。")
-                                  : tHtml("尚未在「代理池」中启用全局前置线路；请先在右上角「代理池」设置并开启前置中转。")
-                              }</div>`
+                    gateEntries.length === 0
+                      ? `<option value="">没有可选择的代理入口</option>`
+                      : !gateHasSelectableEntry
+                        ? `<option value="">全部入口已被其他账号占用，不能静默共享</option>`
+                      : `${
+                          gateNeedsExplicitEntry
+                            ? `<option value=""${selectedGateEntryId ? "" : " selected"}>请选择一个入口重建绑定</option>`
                             : ""
-                        }
-                      `
-                      : ""
+                        }${gateEntries
+                          .map(
+                            (entry) => {
+                              const selectable = proxyGateEntryIsSelectable(
+                                accountModal,
+                                gateAssignment,
+                                entry
+                              );
+                              return `<option value="${escapeHtml(entry.entryId)}"${entry.entryId === selectedGateEntryId ? " selected" : ""}${selectable ? "" : " disabled"}>${escapeHtml(`${proxyGateHealthText(entry.health, entry.latencyMs)} · ${entry.displayName} · ${entry.type}${proxyGateEntryConflictText(entry)}`)}</option>`;
+                            }
+                          )
+                          .join("")}`
                   }
-                `
-            }
-            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
-            <div class="modal-hint">${
-              selectedPool
-                ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
-                : tHtml(
-                    "仅作用于内嵌页面与协议直连（外部浏览器与更新检查不走此代理）；支持 Resin 粘性模板 {0}、{1}、{2}。",
-                    "<code>{account}</code>",
-                    "<code>{provider}</code>",
-                    "<code>{short_uuid}</code>"
-                  )
-            }</div>
+                </select>
+                <div class="modal-hint">${!gateHasSelectableEntry && gateEntries.length > 0 ? "所有候选入口都已被其他账号占用。为避免账号共用出口，新增和重绑被阻止；请清理孤立绑定、更新代理池或先使用其他代理模式。" : gateBindingMissing ? "Gate 快照中找不到该账号的旧绑定，账号保持 fail-closed。请明确选择一个入口重建绑定；不会回退直连。" : gateNeedsExplicitEntry ? "当前绑定已失效，请选择一个未被其他账号占用的新入口重新绑定。" : creating ? "可用、未占用且同链重复少的入口自动排在前面；任一步失败都会回滚，不会生成直连账号。" : "入口按健康、占用、同链重复数和延迟排序；当前账号自身的绑定不计入占用。保存后会把固定本地端点写入账号，并清空上游代理池字段。"}</div>
+                ${modal.gateError ? `<div class="proxy-test-box err" role="alert">${escapeHtml(modal.gateError)}</div>` : ""}
+                ${modal.gateSuccess ? `<div class="proxy-test-box ok" role="status">${escapeHtml(modal.gateSuccess)}</div>` : ""}
+                ${renderProxyGateDiagnostics(
+                  modal.gateDiagnostics,
+                  modal.gatePoolDiff,
+                  modal.gateDiagnosticsError,
+                  modal.gatePoolDiffError,
+                  Boolean(modal.gateDiagnosing),
+                  Boolean(modal.gatePoolConfirming),
+                  modal.gateOrphanCleaning ?? null
+                )}
+              </div>
+            ` : ""}
+            ${!modal.gateExpanded && testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
+            <div class="modal-hint">${modal.gateExpanded ? "Proxy Gate、上游路由器代理池和手动代理三选一。Gate 模式会清空 proxy_pool_id / proxy_pool_node_id，退出 Gate 后才可切换其他模式。" : selectedPool ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。") : tHtml(
+              "仅作用于内嵌页面与协议直连（外部浏览器与更新检查不走此代理）；支持 Resin 粘性模板 {0}、{1}、{2}。",
+              "<code>{account}</code>",
+              "<code>{provider}</code>",
+              "<code>{short_uuid}</code>"
+            )}</div>
           ` : ""}
           <label class="modal-desc" for="modal-timezone-input">${tHtml("自定义时区（留空跟随系统）")}</label>
           <input id="modal-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("IANA 时区（例如 America/New_York、Asia/Tokyo）")}" value="${escapeHtml(modal.timezoneDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
@@ -11067,6 +12536,7 @@ function render(): void {
         <div class="mobile-shell wx-mobile">
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderProxyPoolWatchToast()}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -11096,6 +12566,7 @@ function render(): void {
             </button>
           </nav>
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderProxyPoolWatchToast()}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -11109,6 +12580,7 @@ function render(): void {
         ${renderDesktopMiddleColumn(snapshot, provider)}
         ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
         ${renderDesktopNoticeToast(snapshot)}
+        ${renderProxyPoolWatchToast()}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
       </div>
@@ -11226,7 +12698,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openAddModalForProvider = async (targetPid: ProviderId) => {
-    await setModal({
+    const nextModal: AccountModal = {
       kind: "add",
       providerId: targetPid,
       draft: "",
@@ -11236,7 +12708,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       proxyPoolNodeIdDraft: "",
       timezoneDraft: "",
       cookieDraft: "",
-    });
+      gateExpanded: state.platform === "windows",
+      gateSnapshot: null,
+      gateProbe: null,
+      gateSelectedEntryId: undefined,
+      gateSearch: "",
+      gateLoading: false,
+      gateError: null,
+    };
+    await setModal(nextModal);
+    if (nextModal.gateExpanded) {
+      await loadProxyGateForModal(nextModal);
+    }
   };
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
@@ -11276,6 +12759,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (usesNativeDirectStage(refreshed)) {
         await setModal({ kind: "cue-auth", providerId: targetPid, uuid });
       }
+    }
+  };
+
+  const openAccountSettings = async (acc: AccountRecord) => {
+    const nextModal: AccountModal = {
+      kind: "rename",
+      account: acc,
+      draft: acc.autoAlias ? "" : acc.alias,
+      proxyDraft: acc.proxyUrl ?? "",
+      proxyPoolIdDraft: acc.proxyPoolId ?? "",
+      proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+      timezoneDraft: acc.timezone ?? "",
+      cookieDraft: "",
+      lightweightChat: Boolean(acc.lightweightChat),
+      gateExpanded: isProxyGateEndpoint(acc.proxyUrl),
+      gateSnapshot: null,
+      gateProbe: null,
+      gateSelectedEntryId: undefined,
+      gateSearch: "",
+      gateLoading: false,
+      gateError: null,
+    };
+    await setModal(nextModal);
+    if (nextModal.gateExpanded) {
+      await loadProxyGateForModal(nextModal);
     }
   };
 
@@ -14312,6 +15820,181 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
   document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
+  document
+    .querySelector("#settings-open-proxy-gate-setup-btn")
+    ?.addEventListener("click", () => {
+      const returnToSettings = modal.kind === "settings" ? modal : null;
+      void openProxyGateSetupModal(returnToSettings);
+    });
+  document
+    .querySelector("#settings-open-proxy-gate-batch-btn")
+    ?.addEventListener("click", () => {
+      const returnToSettings = modal.kind === "settings" ? modal : null;
+      void openProxyGateBatchMigrationModal(returnToSettings);
+    });
+
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-batch-source")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-batch" || modal.busy) return;
+      modal.sourcePath = (event.currentTarget as HTMLSelectElement).value;
+      modal.report = null;
+      modal.error = null;
+      render();
+    });
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-batch-entry")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-batch" || modal.busy) return;
+      modal.entryId = (event.currentTarget as HTMLSelectElement).value;
+      modal.report = null;
+      modal.error = null;
+      render();
+    });
+  document
+    .querySelector("#proxy-gate-batch-plan")
+    ?.addEventListener("click", async () => {
+      const currentModal = modal;
+      if (
+        currentModal.kind !== "proxy-gate-batch" ||
+        currentModal.busy ||
+        !currentModal.sourcePath ||
+        !currentModal.entryId
+      ) {
+        return;
+      }
+      currentModal.busy = "plan";
+      currentModal.error = null;
+      render();
+      try {
+        currentModal.report = await invoke<ProxyGateMigrationReport>(
+          "plan_proxy_gate_account_migration",
+          {
+            poolSourcePath: currentModal.sourcePath,
+            entryId: currentModal.entryId,
+          }
+        );
+      } catch (error) {
+        currentModal.error = String(error);
+      } finally {
+        currentModal.busy = null;
+        if (modal === currentModal) render();
+      }
+    });
+  const runBatchMigration = async (mode: "execute" | "resume") => {
+    const currentModal = modal;
+    if (
+      currentModal.kind !== "proxy-gate-batch" ||
+      currentModal.busy ||
+      !currentModal.report
+    ) {
+      return;
+    }
+    const ids =
+      mode === "resume"
+        ? currentModal.report.results
+            .filter(
+              (result) =>
+                result.status === "failed" || result.status === "running"
+            )
+            .map((result) => result.accountId)
+        : currentModal.report.results
+            .filter(
+              (result) =>
+                result.status === "pending" ||
+                result.status === "failed" ||
+                result.status === "running"
+            )
+            .map((result) => result.accountId);
+    if (ids.length === 0) return;
+    currentModal.busy = mode;
+    currentModal.error = null;
+    render();
+    try {
+      currentModal.report =
+        await invoke<ProxyGateMigrationReport>(
+          "execute_proxy_gate_account_migration",
+          {
+            planId: currentModal.report.planId,
+            accountIds: ids,
+          }
+        );
+      snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+    } catch (error) {
+      currentModal.error = String(error);
+    } finally {
+      currentModal.busy = null;
+      if (modal === currentModal) render();
+    }
+  };
+  document
+    .querySelector("#proxy-gate-batch-execute")
+    ?.addEventListener("click", () => void runBatchMigration("execute"));
+  document
+    .querySelector("#proxy-gate-batch-resume")
+    ?.addEventListener("click", () => void runBatchMigration("resume"));
+
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-setup-exe")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      modal.selectedGatePath = (event.currentTarget as HTMLSelectElement).value || null;
+      modal.probe = null;
+      modal.error = null;
+      modal.notice = null;
+      render();
+    });
+  document
+    .querySelector<HTMLSelectElement>("#proxy-gate-setup-pool")
+    ?.addEventListener("change", (event) => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      modal.poolSelectionMode = "candidate";
+      modal.selectedPoolPath = (event.currentTarget as HTMLSelectElement).value || null;
+      modal.manualPoolPath = modal.selectedPoolPath ?? "";
+      modal.probe = null;
+      modal.error = null;
+      modal.notice = null;
+      render();
+    });
+  document
+    .querySelector<HTMLInputElement>("#proxy-gate-setup-manual-pool")
+    ?.addEventListener("input", (event) => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      modal.poolSelectionMode = "manual";
+      modal.manualPoolPath = (event.currentTarget as HTMLInputElement).value;
+      modal.probe = null;
+    });
+  document
+    .querySelector("#proxy-gate-setup-refresh-btn")
+    ?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      void loadProxyGateSetup(modal);
+    });
+  document
+    .querySelector("#proxy-gate-setup-probe-btn")
+    ?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      void probeProxyGateSetupSelection(modal);
+    });
+  document
+    .querySelector("#proxy-gate-setup-save-btn")
+    ?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      void applyProxyGateSetupSelection(modal, false);
+    });
+  document
+    .querySelector("#proxy-gate-setup-start-btn")
+    ?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      void applyProxyGateSetupSelection(modal, true);
+    });
+  document
+    .querySelector("#proxy-gate-setup-later-btn")
+    ?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-gate-setup" || modal.busy) return;
+      const returnToSettings = modal.returnToSettings ?? null;
+      void setModal(returnToSettings ?? { kind: "none" });
+    });
 
   if (modal.kind === "proxy-pool") {
     document.querySelector<HTMLInputElement>("#relay-enabled-checkbox")?.addEventListener("change", (ev) => {
@@ -14856,7 +16539,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    const nextModal: AccountModal = {
+      kind: "add",
+      providerId: provider.id,
+      draft: "",
+      proxyDraft: "",
+      proxyViaRelayDraft: false,
+      proxyPoolIdDraft: "",
+      proxyPoolNodeIdDraft: "",
+      timezoneDraft: "",
+      cookieDraft: "",
+      gateExpanded: state.platform === "windows",
+      gateSnapshot: null,
+      gateProbe: null,
+      gateSelectedEntryId: undefined,
+      gateSearch: "",
+      gateLoading: false,
+      gateError: null,
+    };
+    await setModal(nextModal);
+    if (nextModal.gateExpanded) {
+      await loadProxyGateForModal(nextModal);
+    }
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -15697,6 +17401,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     dismissDesktopNoticeNow();
   });
 
+  document.querySelector("#proxy-pool-watch-dismiss")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const notice = currentProxyPoolWatchNotice();
+    if (!notice) return;
+    saveProxyPoolWatchDismissedKey(notice.key);
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#proxy-pool-watch-refresh")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void checkProxyPoolWatch(true);
+  });
+
   const topToastEl = document.querySelector("#wx-top-toast");
   if (topToastEl) {
     topToastEl.addEventListener("mouseenter", () => {
@@ -15768,6 +17485,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       updateState.error = String(err);
       rerenderPreservingScroll();
     }
+  });
+
+  document.querySelector("#update-refresh-backups-btn")?.addEventListener("click", () => {
+    void loadUpdateBackups();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-update-restore-backup]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void scheduleUpdateRestore(button.dataset.updateRestoreBackup ?? "");
+    });
   });
 
   document.querySelectorAll<HTMLElement>("[data-resolve-uuid]").forEach((btn) => {
@@ -15857,7 +17584,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetPid = resolveElementProviderId(btn, provider.id);
       const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
       if (acc) {
-        await setModal({
+        const nextModal: AccountModal = {
           kind: "rename",
           account: acc,
           draft: acc.autoAlias ? "" : acc.alias,
@@ -15868,8 +17595,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
-        });
+          gateExpanded: isProxyGateEndpoint(acc.proxyUrl),
+          gateSnapshot: null,
+          gateProbe: null,
+          gateSelectedEntryId: undefined,
+          gateSearch: "",
+          gateLoading: false,
+          gateError: null,
+        };
+        await setModal(nextModal);
+        if (nextModal.gateExpanded) {
+          await loadProxyGateForModal(nextModal);
+        }
       }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-proxy-pool-account-id]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const accountId = button.dataset.proxyPoolAccountId;
+      if (!accountId) return;
+      const separator = accountId.indexOf(":");
+      const providerId = separator < 0 ? "" : accountId.slice(0, separator);
+      const uuid = separator < 0 ? accountId : accountId.slice(separator + 1);
+      const acc = state.accounts.find(
+        (account) => account.providerId === providerId && account.uuid === uuid
+      );
+      if (acc) await openAccountSettings(acc);
     });
   });
 
@@ -16208,6 +17961,303 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  });
+
+  document.querySelector("#proxy-gate-toggle")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.saving
+    ) {
+      return;
+    }
+    const assignment =
+      currentModal.kind === "rename" && currentModal.gateSnapshot
+        ? proxyGateAssignmentFor(
+            currentModal.gateSnapshot.assignments,
+            currentModal.account.providerId,
+            currentModal.account.uuid
+          )
+        : undefined;
+    const needsExplicitEntry = proxyGateAccountNeedsExplicitGateChoice(
+      currentModal,
+      assignment
+    );
+    if (needsExplicitEntry) {
+      currentModal.gateError =
+        "该账号当前使用 Gate 端点，但旧绑定缺失或已失效。请先恢复绑定，不能切换到其他代理模式。";
+      render();
+      return;
+    }
+    currentModal.gateExpanded = !currentModal.gateExpanded;
+    currentModal.gateError = null;
+    currentModal.proxyTestResult = null;
+    if (currentModal.gateExpanded) {
+      currentModal.proxyPoolIdDraft = "";
+      currentModal.proxyPoolNodeIdDraft = "";
+      render();
+      await loadProxyGateForModal(currentModal);
+    } else {
+      if (currentModal.kind === "rename" && assignment) {
+        currentModal.proxyDraft = "";
+      }
+      render();
+    }
+  });
+
+  document.querySelector("#proxy-gate-diagnose")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gateDiagnosing
+    ) {
+      return;
+    }
+    currentModal.gateDiagnosing = true;
+    currentModal.gateDiagnostics = null;
+    currentModal.gateDiagnosticsError = null;
+    currentModal.gatePoolDiff = null;
+    currentModal.gatePoolDiffError = null;
+    render();
+    try {
+      const [diagnosticsResult, poolDiffResult] = await Promise.allSettled([
+        invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+        invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+      ]);
+      if (modal !== currentModal) return;
+      if (diagnosticsResult.status === "fulfilled") {
+        currentModal.gateDiagnostics = diagnosticsResult.value;
+      } else {
+        currentModal.gateDiagnosticsError = String(diagnosticsResult.reason);
+      }
+      if (poolDiffResult.status === "fulfilled") {
+        currentModal.gatePoolDiff = poolDiffResult.value;
+        acceptProxyPoolWatchResult(poolDiffResult.value);
+      } else {
+        currentModal.gatePoolDiffError = String(poolDiffResult.reason);
+        acceptProxyPoolWatchResult(
+          proxyPoolWatchDiff,
+          currentModal.gatePoolDiffError
+        );
+      }
+    } finally {
+      currentModal.gateDiagnosing = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-proxy-gate-orphan-cleanup]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const currentModal = modal;
+      if (
+        (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+        currentModal.gateOrphanCleaning
+      ) {
+        return;
+      }
+      const accountId = button.dataset.accountId ?? "";
+      const entryId = button.dataset.entryId ?? "";
+      const fingerprint = button.dataset.fingerprint ?? "";
+      const port = Number(button.dataset.port ?? "0");
+      const endpoint = button.dataset.endpoint ?? "";
+      const instanceId = currentModal.gateDiagnostics?.controlInstanceId ?? "";
+      if (!accountId || !entryId || !fingerprint || !port || !endpoint || !instanceId) {
+        currentModal.gateError = t("诊断状态不完整，请重新运行诊断");
+        render();
+        return;
+      }
+      if (!window.confirm(t("确认清理孤立绑定 {0}？只解除该 accountId，其他绑定保持不变。", accountId))) {
+        return;
+      }
+      currentModal.gateOrphanCleaning = accountId;
+      currentModal.gateError = null;
+      currentModal.gateSuccess = null;
+      render();
+      try {
+        const result = await invoke<ProxyGateOrphanCleanupResult>(
+          "cleanup_orphan_proxy_gate_binding",
+          {
+            accountId,
+            expectedEntryId: entryId,
+            expectedFingerprint: fingerprint,
+            expectedPort: port,
+            expectedEndpoint: endpoint,
+            expectedInstanceId: instanceId,
+            confirmed: true,
+          }
+        );
+        if (modal !== currentModal) return;
+        currentModal.gateSuccess = result.status === "already_absent"
+          ? t("目标绑定已不存在，无需再次清理")
+          : t("孤立绑定已清理，其他账号绑定未修改");
+        const [diagnosticsResult, poolDiffResult] = await Promise.allSettled([
+          invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+          invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+        ]);
+        if (modal !== currentModal) return;
+        if (diagnosticsResult.status === "fulfilled") {
+          currentModal.gateDiagnostics = diagnosticsResult.value;
+        }
+        if (poolDiffResult.status === "fulfilled") {
+          currentModal.gatePoolDiff = poolDiffResult.value;
+        }
+      } catch (error) {
+        if (modal === currentModal) currentModal.gateError = String(error);
+      } finally {
+        currentModal.gateOrphanCleaning = null;
+        if (modal === currentModal) render();
+      }
+    });
+  });
+
+  document.querySelector("#proxy-pool-confirm-baseline")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gatePoolConfirming
+    ) {
+      return;
+    }
+    const revision = currentModal.gatePoolDiff?.currentRevision;
+    if (!currentModal.gatePoolDiff?.canConfirmRevision || !revision) return;
+    currentModal.gatePoolConfirming = true;
+    currentModal.gatePoolDiffError = null;
+    render();
+    try {
+      const diff = await invoke<ProxyPoolRevisionDiff>(
+        "confirm_proxy_pool_revision",
+        { revision }
+      );
+      if (modal === currentModal) {
+        currentModal.gatePoolDiff = diff;
+        acceptProxyPoolWatchResult(diff);
+      }
+    } catch (error) {
+      if (modal === currentModal) {
+        currentModal.gatePoolDiffError = String(error);
+        acceptProxyPoolWatchResult(
+          currentModal.gatePoolDiff,
+          currentModal.gatePoolDiffError
+        );
+      }
+    } finally {
+      currentModal.gatePoolConfirming = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelector("#proxy-gate-probe")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (
+      (currentModal.kind !== "add" && currentModal.kind !== "rename") ||
+      currentModal.gateLoading
+    ) {
+      return;
+    }
+    await loadProxyGateForModal(currentModal);
+    if (modal !== currentModal) return;
+    const entries = proxyGatePickerEntries(currentModal);
+    const assignment =
+      currentModal.kind === "rename" && currentModal.gateSnapshot
+        ? proxyGateAssignmentFor(
+            currentModal.gateSnapshot.assignments,
+            currentModal.account.providerId,
+            currentModal.account.uuid
+          )
+        : undefined;
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
+        currentModal,
+        entries,
+        assignment,
+        proxyGateAccountNeedsExplicitGateChoice(currentModal, assignment)
+      ) || undefined;
+    render();
+  });
+
+  document.querySelector("#proxy-gate-unassign")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.gateLoading) return;
+    const assignment = currentModal.gateSnapshot
+      ? proxyGateAssignmentFor(
+          currentModal.gateSnapshot.assignments,
+          currentModal.account.providerId,
+          currentModal.account.uuid
+        )
+      : undefined;
+    if (!assignment) {
+      currentModal.gateError = "无法确认旧 Gate 绑定，已拒绝直接解除。请先点击“检测并排序”。";
+      render();
+      return;
+    }
+    if (!assignment.bindingValid) {
+      currentModal.gateError =
+        "当前绑定已失效，必须先从列表明确选择一个入口重新绑定。";
+      render();
+      return;
+    }
+    currentModal.gateLoading = true;
+    currentModal.gateError = null;
+    render();
+    try {
+      const gate = await invoke<ProxyGateSnapshot>(
+        "unassign_proxy_gate_account",
+        {
+          providerId: currentModal.account.providerId,
+          uuid: currentModal.account.uuid,
+        }
+      );
+      const manager = await invoke<ManagerSnapshot>("get_manager_state");
+      if (modal !== currentModal) return;
+      currentModal.gateSnapshot = gate;
+      currentModal.gateProbe = null;
+      currentModal.gateSelectedEntryId = undefined;
+      currentModal.gateExpanded = false;
+      currentModal.proxyDraft = "";
+      currentModal.proxyPoolIdDraft = "";
+      currentModal.proxyPoolNodeIdDraft = "";
+      const refreshed = manager.accounts.find(
+        (account) =>
+          account.providerId === currentModal.account.providerId &&
+          account.uuid === currentModal.account.uuid
+      );
+      if (refreshed) currentModal.account = refreshed;
+      snapshot = manager;
+    } catch (err) {
+      if (modal === currentModal) currentModal.gateError = String(err);
+    } finally {
+      currentModal.gateLoading = false;
+      if (modal === currentModal) render();
+    }
+  });
+
+  document.querySelector("#modal-proxy-gate-select")?.addEventListener("change", (event) => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    modal.gateSelectedEntryId = (event.currentTarget as HTMLSelectElement).value;
+    modal.gateError = null;
+  });
+
+  document.querySelector("#modal-proxy-gate-search")?.addEventListener("input", (event) => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    const currentModal = modal;
+    currentModal.gateSearch = (event.currentTarget as HTMLInputElement).value;
+    const entries = proxyGatePickerEntries(currentModal);
+    const assignment =
+      currentModal.kind === "rename" && currentModal.gateSnapshot
+        ? proxyGateAssignmentFor(
+            currentModal.gateSnapshot.assignments,
+            currentModal.account.providerId,
+            currentModal.account.uuid
+          )
+        : undefined;
+    currentModal.gateSelectedEntryId =
+      proxyGateResolveSelectedEntryId(
+        currentModal,
+        entries,
+        assignment,
+        proxyGateAccountNeedsExplicitGateChoice(currentModal, assignment)
+      ) || undefined;
+    render();
   });
 
   document.querySelector("#modal-clear-data-btn")?.addEventListener("click", async () => {
@@ -17250,43 +19300,319 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (currentModal.saving) return;
       const supportsProxy = supportsAccountProxy(state.platform);
       const alias = currentModal.draft.trim();
-      const proxyPoolId = supportsProxy ? currentModal.proxyPoolIdDraft.trim() : undefined;
-      const proxyPoolNodeId =
-        supportsProxy && proxyPoolId ? currentModal.proxyPoolNodeIdDraft.trim() : undefined;
-      const proxyUrl =
-        supportsProxy && !proxyPoolId ? currentModal.proxyDraft.trim() : undefined;
       const timezone = currentModal.timezoneDraft.trim();
       currentModal.error = undefined;
+      currentModal.gateError = null;
+      currentModal.gateSuccess = null;
       currentModal.saving = true;
       render();
       let saved = false;
+      let keepOpen = false;
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
-        const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
-        saved = currentModal.kind === "add"
-          ? await callCommand("add_account", {
-            providerId: currentModal.providerId,
-            alias,
-            proxyUrl: proxyUrl ?? "",
-            timezone,
-            rawCookies: rawCookies || undefined,
-            proxyPoolId: proxyPoolId || undefined,
-            proxyPoolNodeId: proxyPoolNodeId || undefined,
-            proxyViaRelay,
-          })
-          : await callCommand("rename_account", {
-            providerId: currentModal.account.providerId,
-            uuid: currentModal.account.uuid,
-            alias,
-            proxyUrl: proxyUrl ?? "",
-            timezone,
-            proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
-            proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
-            proxyViaRelay,
-          });
+        if (currentModal.kind === "add") {
+          if (currentModal.gateExpanded) {
+            const entryId = currentModal.gateSelectedEntryId;
+            if (!entryId) {
+              currentModal.gateError =
+                "没有可用的未占用 Proxy Gate 入口；请检测代理池或清理其他账号的占用后再试";
+              return;
+            }
+            const targetEntry = proxyGatePickerEntries(currentModal).find(
+              (entry) => entry.entryId === entryId
+            );
+            if (
+              !targetEntry ||
+              !proxyGateEntryIsSelectable(currentModal, undefined, targetEntry)
+            ) {
+              currentModal.gateError =
+                "所选 Proxy Gate 入口已被其他账号占用；为避免共用出口，已阻止创建账号。请选择未占用入口。";
+              return;
+            }
+            saved = await callCommand("add_account_with_proxy_gate", {
+              providerId: currentModal.providerId,
+              alias,
+              timezone,
+              rawCookies: rawCookies || undefined,
+              entryId,
+            });
+          } else {
+            const proxyPoolId = supportsProxy
+              ? currentModal.proxyPoolIdDraft.trim()
+              : undefined;
+            const proxyPoolNodeId =
+              supportsProxy && proxyPoolId
+                ? currentModal.proxyPoolNodeIdDraft.trim()
+                : undefined;
+            const proxyUrl =
+              supportsProxy && !proxyPoolId
+                ? currentModal.proxyDraft.trim()
+                : undefined;
+            const proxyViaRelay =
+              supportsProxy && !proxyPoolId
+                ? Boolean(currentModal.proxyViaRelayDraft)
+                : undefined;
+            saved = await callCommand("add_account", {
+              providerId: currentModal.providerId,
+              alias,
+              proxyUrl: proxyUrl ?? "",
+              timezone,
+              rawCookies: rawCookies || undefined,
+              proxyPoolId: proxyPoolId || undefined,
+              proxyPoolNodeId: proxyPoolNodeId || undefined,
+              proxyViaRelay,
+            });
+          }
+        } else {
+          const assignment = currentModal.gateSnapshot
+            ? proxyGateAssignmentFor(
+                currentModal.gateSnapshot.assignments,
+                currentModal.account.providerId,
+                currentModal.account.uuid
+              )
+            : undefined;
+          const wasGateBound =
+            isProxyGateEndpoint(currentModal.account.proxyUrl) ||
+            Boolean(assignment);
+
+          if (currentModal.gateExpanded) {
+            const entryId = currentModal.gateSelectedEntryId;
+            if (!entryId) {
+              currentModal.gateError =
+                "请明确选择一个 Proxy Gate 入口；旧绑定缺失或失效的账号不会默认选中首个入口。";
+              return;
+            }
+            if (
+              !assignment &&
+              isProxyGateEndpoint(currentModal.account.proxyUrl) &&
+              !currentModal.gateSnapshot?.available
+            ) {
+              currentModal.gateError =
+                "账号当前已使用 Gate 端点，但 Gate 快照不可用，无法确认旧绑定。请先启动 Gate 并重新检测。";
+              return;
+            }
+            const targetEntry = proxyGatePickerEntries(currentModal).find(
+              (entry) => entry.entryId === entryId
+            );
+            if (!targetEntry?.fingerprint) {
+              currentModal.gateError =
+                "所选入口缺少 fingerprint，请重新检测后再试";
+              return;
+            }
+            const bindingChanges =
+              !assignment ||
+              proxyGateAccountNeedsRebind(currentModal, assignment) ||
+              assignment.entryId !== entryId ||
+              assignment.fingerprint !== targetEntry.fingerprint;
+            if (
+              bindingChanges &&
+              !proxyGateEntryIsSelectable(
+                currentModal,
+                assignment,
+                targetEntry
+              )
+            ) {
+              currentModal.gateError =
+                "所选 Proxy Gate 入口已被其他账号占用；为避免共用出口，已阻止绑定。请选择未占用入口。";
+              return;
+            }
+            if (!assignment) {
+              const gate = await invoke<ProxyGateSnapshot>(
+                "assign_proxy_gate_account",
+                {
+                  providerId: currentModal.account.providerId,
+                  uuid: currentModal.account.uuid,
+                  accountAlias: alias,
+                  timezone,
+                  entryId,
+                }
+              );
+              const manager = await invoke<ManagerSnapshot>("get_manager_state");
+              currentModal.gateSnapshot = gate;
+              snapshot = manager;
+              const refreshed = manager.accounts.find(
+                (account) =>
+                  account.providerId === currentModal.account.providerId &&
+                  account.uuid === currentModal.account.uuid
+              );
+              if (refreshed) currentModal.account = refreshed;
+              saved = true;
+            } else if (
+              proxyGateAccountNeedsRebind(currentModal, assignment) ||
+              assignment.entryId !== entryId ||
+              assignment.fingerprint !== targetEntry.fingerprint
+            ) {
+              const wasAffected = Boolean(
+                currentModal.gatePoolDiff?.affectedAccountIds.includes(
+                  proxyGateProviderAccountId(
+                    currentModal.account.providerId,
+                    currentModal.account.uuid
+                  )
+                )
+              );
+              const poolSourcePath = currentModal.gatePoolDiff?.sourcePath;
+              const poolRevision = currentModal.gatePoolDiff?.currentRevision;
+              if (!poolSourcePath || !poolRevision) {
+                currentModal.gateError =
+                  "无法读取当前代理池来源或 revision，已拒绝重绑；请先运行诊断并重新检测。";
+                return;
+              }
+              const gate = await invoke<ProxyGateSnapshot>(
+                "rebind_proxy_gate_account",
+                {
+                  providerId: currentModal.account.providerId,
+                  uuid: currentModal.account.uuid,
+                  accountAlias: alias,
+                  timezone,
+                  entryId,
+                  expectedPoolSourcePath: poolSourcePath,
+                  expectedPoolRevision: poolRevision,
+                  expectedEntryId: assignment.entryId,
+                  expectedFingerprint: assignment.fingerprint,
+                  expectedPort: assignment.port,
+                  expectedEndpoint: assignment.endpoint,
+                  expectedTargetFingerprint: targetEntry.fingerprint,
+                }
+              );
+              currentModal.gateSnapshot = gate;
+              const [managerResult, probeResult, diffResult, diagnosticsResult] =
+                await Promise.allSettled([
+                  invoke<ManagerSnapshot>("get_manager_state"),
+                  invoke<ProxyGateProbeSnapshot>("probe_proxy_gate_pool"),
+                  invoke<ProxyPoolRevisionDiff>("get_proxy_pool_diff"),
+                  invoke<ProxyGateDiagnostics>("diagnose_proxy_gate"),
+                ]);
+              if (managerResult.status === "fulfilled") {
+                snapshot = managerResult.value;
+                const refreshed = snapshot.accounts.find(
+                  (account) =>
+                    account.providerId === currentModal.account.providerId &&
+                    account.uuid === currentModal.account.uuid
+                );
+                if (refreshed) currentModal.account = refreshed;
+              }
+              if (probeResult.status === "fulfilled") {
+                currentModal.gateProbe = probeResult.value;
+              } else {
+                currentModal.gateProbe = null;
+              }
+              currentModal.gatePoolDiff =
+                diffResult.status === "fulfilled" ? diffResult.value : null;
+              acceptProxyPoolWatchResult(
+                diffResult.status === "fulfilled"
+                  ? currentModal.gatePoolDiff
+                  : proxyPoolWatchDiff,
+                diffResult.status === "rejected"
+                  ? String(diffResult.reason)
+                  : null
+              );
+              currentModal.gateDiagnostics =
+                diagnosticsResult.status === "fulfilled"
+                  ? diagnosticsResult.value
+                  : null;
+              currentModal.gateDiagnosticsError =
+                diagnosticsResult.status === "rejected"
+                  ? String(diagnosticsResult.reason)
+                  : null;
+              currentModal.gatePoolDiffError =
+                diffResult.status === "rejected"
+                  ? String(diffResult.reason)
+                  : null;
+              currentModal.gateSelectedEntryId = entryId;
+              currentModal.gateError = null;
+              const remaining = currentModal.gatePoolDiff?.affectedAccountIds.length;
+              currentModal.gateSuccess =
+                remaining === 0
+                  ? "账号已原子重绑，当前周更受影响账号已全部处理；请核对摘要后记录为已核对。"
+                  : typeof remaining === "number"
+                    ? `账号已原子重绑；仍有 ${remaining} 个受影响账号需要处理。`
+                    : "账号已原子重绑；周更摘要刷新失败，暂不能确认基线。";
+              saved = true;
+              if (wasAffected) {
+                keepOpen = true;
+              }
+            } else {
+              saved = await callCommand("rename_account", {
+                providerId: currentModal.account.providerId,
+                uuid: currentModal.account.uuid,
+                alias,
+                proxyUrl: assignment.endpoint || currentModal.account.proxyUrl || "",
+                timezone,
+                proxyPoolId: "",
+                proxyPoolNodeId: "",
+              });
+            }
+          } else {
+            if (
+              !assignment &&
+              isProxyGateEndpoint(currentModal.account.proxyUrl)
+            ) {
+              currentModal.gateError =
+                "账号当前已使用 Gate 端点，但无法确认旧绑定。已拒绝切换代理模式，请先运行“检测并排序”。";
+              return;
+            }
+            if (wasGateBound) {
+              await invoke<ProxyGateSnapshot>(
+                "unassign_proxy_gate_account",
+                {
+                  providerId: currentModal.account.providerId,
+                  uuid: currentModal.account.uuid,
+                }
+              );
+              snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+              currentModal.gateSnapshot = null;
+              currentModal.gateProbe = null;
+              currentModal.gateSelectedEntryId = undefined;
+            }
+            const proxyPoolId = supportsProxy
+              ? currentModal.proxyPoolIdDraft.trim()
+              : undefined;
+            const proxyPoolNodeId =
+              supportsProxy && proxyPoolId
+                ? currentModal.proxyPoolNodeIdDraft.trim()
+                : undefined;
+            const proxyUrl =
+              supportsProxy && !proxyPoolId
+                ? currentModal.proxyDraft.trim()
+                : undefined;
+            const proxyViaRelay =
+              supportsProxy && !proxyPoolId
+                ? Boolean(currentModal.proxyViaRelayDraft)
+                : undefined;
+            saved = await callCommand("rename_account", {
+              providerId: currentModal.account.providerId,
+              uuid: currentModal.account.uuid,
+              alias,
+              proxyUrl: proxyUrl ?? "",
+              timezone,
+              proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
+              proxyPoolNodeId: supportsProxy
+                ? proxyPoolNodeId ?? ""
+                : undefined,
+              proxyViaRelay,
+            });
+          }
+
+          if (
+            saved &&
+            !currentModal.gateExpanded &&
+            (currentModal.account.providerId === "hark" ||
+              currentModal.account.providerId === "muse" ||
+              currentModal.account.providerId === "dot") &&
+            Boolean(currentModal.lightweightChat) !==
+              Boolean(currentModal.account.lightweightChat)
+          ) {
+            saved = await callCommand("set_account_lightweight_chat", {
+              providerId: currentModal.account.providerId,
+              uuid: currentModal.account.uuid,
+              enabled: Boolean(currentModal.lightweightChat),
+            });
+          }
+        }
         if (
           saved &&
           currentModal.kind === "rename" &&
+          currentModal.gateExpanded &&
           (currentModal.account.providerId === "hark" ||
             currentModal.account.providerId === "muse" ||
             currentModal.account.providerId === "dot") &&
@@ -17298,14 +19624,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             enabled: Boolean(currentModal.lightweightChat),
           });
         }
+      } catch (err) {
+        currentModal.gateError = String(err);
+        currentModal.error = String(err);
       } finally {
         currentModal.saving = false;
-        if (modal === currentModal && !saved) {
+        if (modal === currentModal && (!saved || keepOpen)) {
           render();
           document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
         }
       }
-      if (saved && modal === currentModal) {
+      if (saved && !keepOpen && modal === currentModal) {
         await setModal({ kind: "none" });
       }
     } else if (currentModal.kind === "settings") {
@@ -18551,6 +20880,12 @@ async function bootstrap(): Promise<void> {
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
+  window.setTimeout(() => {
+    void checkProxyPoolWatch(true);
+  }, 1500);
+  window.setInterval(() => {
+    void checkProxyPoolWatch(true);
+  }, PROXY_POOL_WATCH_INTERVAL_MS);
   setTimeout(() => {
     void runCheckForUpdates(true);
   }, 3000);
@@ -18561,6 +20896,7 @@ async function bootstrap(): Promise<void> {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
+    void checkProxyPoolWatch();
     void maybeAutoCheckForUpdates();
   });
   window.addEventListener("blur", () => {
@@ -18600,6 +20936,7 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("online", () => {
+    void checkProxyPoolWatch();
     void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
@@ -18607,6 +20944,7 @@ async function bootstrap(): Promise<void> {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
+      void checkProxyPoolWatch();
       void maybeAutoCheckForUpdates();
     }
   });

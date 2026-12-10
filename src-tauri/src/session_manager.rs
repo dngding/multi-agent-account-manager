@@ -6,6 +6,7 @@ use crate::providers::{
   all_provider_infos, classify_top_level_url, is_verified_callback_origin, resolve_provider,
   NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
 };
+use crate::proxy_gate_adapter::ProxyGateAdapter;
 #[cfg(desktop)]
 use crate::site_adapters::SiteAdapterConfig;
 use crate::site_adapters::{self, SiteAdaptersSnapshot};
@@ -8007,6 +8008,33 @@ impl SessionManager {
     Ok(self.get_snapshot().await)
   }
 
+  #[cfg(windows)]
+  pub async fn add_account_with_proxy_gate(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    adapter: &ProxyGateAdapter,
+    entry_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .add_account_internal(
+        app,
+        raw_provider,
+        raw_alias,
+        None,
+        raw_timezone,
+        raw_cookies,
+        None,
+        None,
+        None,
+        Some((adapter, entry_id)),
+      )
+      .await
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn add_account(
     self: &Arc<Self>,
@@ -8020,7 +8048,45 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .add_account_internal(
+        app,
+        raw_provider,
+        raw_alias,
+        raw_proxy_url,
+        raw_timezone,
+        raw_cookies,
+        raw_proxy_pool_id,
+        raw_proxy_pool_node_id,
+        proxy_via_relay,
+        None,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn add_account_internal(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    proxy_gate: Option<(&ProxyGateAdapter, &str)>,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    if proxy_gate.is_some()
+      && (raw_proxy_url.is_some()
+        || raw_proxy_pool_id.is_some()
+        || raw_proxy_pool_node_id.is_some()
+        || proxy_via_relay.unwrap_or(false))
+    {
+      return Err("Proxy Gate 与独立代理、代理池和中转链路不能同时启用".to_string());
+    }
     let trimmed = raw_alias.trim();
     let (alias, auto_alias) = if trimmed.is_empty() {
       ("待登录账号".to_string(), true)
@@ -8081,29 +8147,64 @@ impl SessionManager {
     };
     let _ = spec_enabled_check;
 
-    let (created_key, profile_dir) = {
-      let mut locked = self.inner.lock().await;
+    let uuid = {
+      let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再新增账号".to_string());
       }
 
-      let uuid = loop {
+      loop {
         let candidate = Uuid::new_v4().hyphenated().to_string();
         let used_in_accounts = locked.store.accounts.iter().any(|a| a.uuid == candidate);
-        let used_in_cleanup = locked.store.pending_cleanup.iter().any(|k| k.uuid == candidate);
+        let used_in_cleanup = locked
+          .store
+          .pending_cleanup
+          .iter()
+          .any(|k| k.uuid == candidate);
         if !used_in_accounts && !used_in_cleanup {
           break candidate;
         }
-      };
+      }
+    };
 
-      let initial_auth = if parsed_cookie_specs.is_some() {
-        AuthState::Unknown
-      } else {
-        AuthState::LoggedOut
+    let gate_endpoint = if let Some((adapter, entry_id)) = proxy_gate {
+      let assignment = match adapter.assign(provider_id.as_str(), &uuid, entry_id) {
+        Ok(assignment) => assignment,
+        Err(error) => {
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
+          return Err(format!("Proxy Gate 绑定失败：{error}"));
+        }
       };
+      if let Err(error) = adapter.preflight(provider_id.as_str(), &uuid) {
+        let _ = adapter.unassign(provider_id.as_str(), &uuid);
+        return Err(format!("Proxy Gate 检查未通过，已回滚绑定：{error}"));
+      }
+      proxy_raw = assignment.endpoint.clone();
+      Some(assignment.endpoint)
+    } else {
+      None
+    };
+    let bound_proxy_url = gate_endpoint.or(proxy_url);
+    let initial_auth = if parsed_cookie_specs.is_some() {
+      AuthState::Unknown
+    } else {
+      AuthState::LoggedOut
+    };
+
+    let (created_key, profile_dir) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        if let Some((adapter, _)) = proxy_gate {
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
+        }
+        return Err("新增账号期间出现 UUID 归属冲突，已回滚 Proxy Gate 绑定".to_string());
+      }
 
       if let Some(ref pid) = clean_pool_id {
         if !locked.store.proxy_pools.iter().any(|p| &p.id == pid) {
+          if let Some((adapter, _)) = proxy_gate {
+            let _ = adapter.unassign(provider_id.as_str(), &uuid);
+          }
           return Err("所选代理池不存在".to_string());
         }
       }
@@ -8114,10 +8215,18 @@ impl SessionManager {
         alias,
         created_at_ms: now_ms(),
         auto_alias,
-        proxy_url,
+        proxy_url: bound_proxy_url,
         proxy_via_relay: effective_via_relay,
-        proxy_pool_id: clean_pool_id.clone(),
-        proxy_pool_node_id: clean_pool_node_id.clone(),
+        proxy_pool_id: if proxy_gate.is_some() {
+          None
+        } else {
+          clean_pool_id.clone()
+        },
+        proxy_pool_node_id: if proxy_gate.is_some() {
+          None
+        } else {
+          clean_pool_node_id.clone()
+        },
         proxy_session_nonce: None,
         timezone,
         avatar_url: None,
@@ -8144,6 +8253,9 @@ impl SessionManager {
       locked.store.accounts.push(new_record);
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
+        if let Some((adapter, _)) = proxy_gate {
+          let _ = adapter.unassign(provider_id.as_str(), &uuid);
+        }
         return Err(err);
       }
       self.mark_store_dirty();
@@ -8163,13 +8275,12 @@ impl SessionManager {
       let win_cold_summary = match write_res {
         Ok(summary) => summary,
         Err(err) => {
-          let mut locked = self.inner.lock().await;
-          locked.cookie_identity_hints.remove(&created_key);
-          locked
-            .store
-            .accounts
-            .retain(|a| !(a.provider_id == created_key.provider_id && a.uuid == created_key.uuid));
-          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          #[cfg(windows)]
+          self
+            .rollback_created_account(app, &created_key, proxy_gate.map(|(adapter, _)| adapter))
+            .await;
+          #[cfg(not(windows))]
+          self.rollback_created_account(app, &created_key).await;
           return Err(err);
         }
       };
@@ -8202,7 +8313,51 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    self.switch_account_internal(app, created_key, false).await
+    if let Err(error) = self
+      .switch_account_internal(app, created_key.clone(), false)
+      .await
+    {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(if proxy_gate.is_some() {
+        format!("账号已绑定 Proxy Gate，但打开失败；可稍后重试：{error}")
+      } else {
+        format!("账号已创建，但打开失败；可稍后重试：{error}")
+      });
+    }
+    Ok(self.get_snapshot().await)
+  }
+
+  async fn rollback_created_account(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    #[cfg(windows)] proxy_gate_adapter: Option<&ProxyGateAdapter>,
+  ) {
+    #[cfg(windows)]
+    if let Some(adapter) = proxy_gate_adapter {
+      let _ = adapter.unassign(key.provider_id.as_str(), &key.uuid);
+    }
+    #[cfg(not(windows))]
+    let _ = (app, key);
+
+    let mut locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .retain(|a| !(a.provider_id == key.provider_id && a.uuid == key.uuid));
+    locked.cookie_identity_hints.remove(key);
+    locked.account_page_errors.remove(key);
+    if !locked.store.pending_cleanup.contains(key) {
+      locked.store.pending_cleanup.push(key.clone());
+    }
+    let _ = save_store_atomic(&locked.store_path, &locked.store);
+    drop(locked);
+
+    if self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+      let mut locked = self.inner.lock().await;
+      locked.store.pending_cleanup.retain(|item| item != key);
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
   }
 
   #[allow(clippy::too_many_arguments)]

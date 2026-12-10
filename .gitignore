@@ -20,6 +20,12 @@ src-tauri/plugins/account-session/ios/.build
 keystore.properties
 .wrangler/
 promo-video/
+acceptance-artifacts/
+acceptance-artifacts-*.html
+.release-artifacts/
+.upstream-drift/
+.upstream-sync/
+_rust-toolchain/
 
 src-tauri/binaries
 qq-support-bot/

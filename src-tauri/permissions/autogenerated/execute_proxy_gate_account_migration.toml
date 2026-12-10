@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-execute-proxy-gate-account-migration"
+description = "Enables the execute_proxy_gate_account_migration command without any pre-configured scope."
+commands.allow = ["execute_proxy_gate_account_migration"]
+
+[[permission]]
+identifier = "deny-execute-proxy-gate-account-migration"
+description = "Denies the execute_proxy_gate_account_migration command without any pre-configured scope."
+commands.deny = ["execute_proxy_gate_account_migration"]
