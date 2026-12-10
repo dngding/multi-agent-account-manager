@@ -12,7 +12,7 @@
     "url": "https://github.com/dngding/multi-agent-account-manager.git",
     "branch": "integration/proxy-gate-v0.6.2",
     "commit": "a8518a57cb70ad392b44c2a6e7cc5895b123b241",
-    "verificationCommit": "pending-ci",
+    "verificationCommit": "69f52ae8bec0dcb9dc6690a92e62ccb0f03da75e",
     "platformPolicy": {
       "windows": "fork-adapted",
       "android": "upstream-only"

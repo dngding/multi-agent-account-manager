@@ -42,3 +42,12 @@ Required before installing over the production v0.5.0 build:
 6. Proxy Gate disconnect and recovery acceptance on Windows
 
 The installed v0.5.0 application remains the production fallback until all checks pass.
+
+## CI acceptance
+
+- Windows validation run `48500645477` completed successfully on 2026-12-10.
+- Verified commit: `69f52ae8bec0dcb9dc6690a92e62ccb0f03da75e`.
+- Artifact: `windows-x64-nsis-acceptance`.
+- Artifact ZIP SHA-256: `b91093363bd608900221f21d4891ae27d9c80bb2fcfd7426ec68aa800ff15f09`.
+- Installer SHA-256: `bd100c650165a7ec8698940be2209ce068f011660c4fca42d60310038224bb4b`.
+- Gate executable SHA-256: `3597f42e7bef7bec87d079da2d82f4176571459648699db7e64d1431f1e17d16`.
