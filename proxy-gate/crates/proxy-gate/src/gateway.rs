@@ -1345,13 +1345,13 @@ listeners:
         let first_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_port = first_probe.local_addr().unwrap().port();
-        let second_port = second_probe.local_addr().unwrap().port();
+        let probe_port = second_probe.local_addr().unwrap().port();
         drop(first_probe);
         drop(second_probe);
-        let (port_start, port_end) = if first_port < second_port {
-            (first_port, second_port)
+        let (port_start, port_end) = if first_port < probe_port {
+            (first_port, probe_port)
         } else {
-            (second_port, first_port)
+            (probe_port, first_port)
         };
         let config_path = directory.join("proxy-gate.json");
         let config = GateConfig {
@@ -1373,7 +1373,7 @@ listeners:
             )
             .await
             .unwrap();
-        let _second = gateway
+        let second = gateway
             .assign(
                 "account-b".to_string(),
                 "http:18082".to_string(),
@@ -1383,6 +1383,8 @@ listeners:
             .await
             .unwrap();
         assert_eq!(first.endpoint, format!("http://127.0.0.1:{port_start}"));
+        let second_port = second.port;
+        assert_eq!(second.endpoint, format!("http://127.0.0.1:{second_port}"));
         assert_eq!(
             TcpStream::connect(("127.0.0.1", port_start)).await.is_ok(),
             true
