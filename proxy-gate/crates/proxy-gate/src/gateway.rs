@@ -1383,7 +1383,11 @@ listeners:
             .await
             .unwrap();
         assert_eq!(first.endpoint, format!("http://127.0.0.1:{port_start}"));
-        let second_port = second.port;
+        let second_port = second
+            .endpoint
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .unwrap();
         assert_eq!(second.endpoint, format!("http://127.0.0.1:{second_port}"));
         assert_eq!(
             TcpStream::connect(("127.0.0.1", port_start)).await.is_ok(),
